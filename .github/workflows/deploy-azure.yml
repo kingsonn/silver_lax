@@ -44,10 +44,10 @@ jobs:
       - name: Smoke test image
         run: |
           docker run -d --name smoke -p 8000:8000 "$IMAGE:$GITHUB_SHA"
+          trap 'docker rm -f smoke >/dev/null 2>&1 || true' EXIT
           sleep 8
-          docker logs smoke || true
-          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/healthz || true)
-          docker rm -f smoke
+          docker logs smoke
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/healthz)
           echo "healthz=$code"
           test "$code" = "200" -o "$code" = "503"
 
