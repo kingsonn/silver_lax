@@ -1,0 +1,2 @@
+- sample-face.jpg: Photo by tehzeebkazmii on Pixabay (https://pixabay.com/photos/highland-cattle-cow-livestock-10239253/)
+- sample-face.jpg: Photo by 3652586 on Pixabay (https://pixabay.com/photos/smile-happy-people-fun-young-2072907/)

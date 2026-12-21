@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Lenskart Fast Shop — Glasses, fast.</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="ticker">Free delivery &middot; 14-day returns &middot; 1,000+ styles &middot; AI stylist on call</div>
+
+  <header class="nav">
+    <a class="brand" href="/" aria-label="Lenskart Fast Shop home">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">Lenskart</span>
+      <span class="brand-tag">Fast Shop</span>
+    </a>
+    <nav class="nav-links" aria-label="Store sections">
+      <a href="#frames">Eyeglasses</a>
+      <a href="#frames">Sunglasses</a>
+      <a href="#perks">Lenses</a>
+      <a href="#perks">Stores</a>
+    </nav>
+    <button class="nav-cta" type="button" onclick="window.openFastShop && window.openFastShop()">Fast Shop AI</button>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-copy">
+        <span class="eyebrow">Colors by Lenskart &middot; Fast Shop</span>
+        <h1>Find your next pair, <span>fast.</span></h1>
+        <p class="hero-sub">Frames that fit your face, budget and lens needs &mdash; picked, priced and delivered without the guesswork.</p>
+        <div class="hero-actions">
+          <button class="btn-yellow" type="button" onclick="window.openFastShop && window.openFastShop()">Open Fast Shop AI</button>
+          <a class="btn-ghost" href="#frames">Browse frames</a>
+        </div>
+        <ul class="hero-points">
+          <li>Prescription &amp; zero-power lenses</li>
+          <li>Live stock, PIN &amp; delivery check</li>
+          <li>Gold member offers</li>
+        </ul>
+      </div>
+      <div class="hero-art" aria-hidden="true">
+        <div class="blob"></div>
+        <div class="hero-card hc-one">
+          <svg viewBox="0 0 320 140" class="hero-glasses"><g fill="none" stroke="#111" stroke-linecap="round"><rect x="26" y="34" width="112" height="76" rx="22" stroke-width="10" fill="#fff8cc"/><rect x="182" y="34" width="112" height="76" rx="22" stroke-width="10" fill="#fff8cc"/><path d="M138 62 Q160 48 182 62" stroke-width="10"/><path d="M26 58 L6 44 M294 58 L314 44" stroke-width="8"/></g></svg>
+        </div>
+        <div class="hero-card hc-two">
+          <svg viewBox="0 0 320 140" class="hero-glasses"><g fill="none" stroke="#7a4a22" stroke-linecap="round"><circle cx="82" cy="72" r="44" stroke-width="10" fill="#f3e3cf"/><circle cx="238" cy="72" r="44" stroke-width="10" fill="#f3e3cf"/><path d="M126 62 Q160 46 194 62" stroke-width="10"/><path d="M38 62 L6 44 M282 62 L314 44" stroke-width="8"/></g></svg>
+        </div>
+        <div class="hero-badge">New season<br><strong>starting &infin;</strong></div>
+      </div>
+    </section>
+
+    <section class="perks" id="perks" aria-label="Why Fast Shop">
+      <div class="perk"><strong>Blue-cut &amp; anti-glare</strong><span>Computer-friendly lenses at ask-only prices</span></div>
+      <div class="perk"><strong>Gold membership</strong><span>Extra savings on frames and lenses</span></div>
+      <div class="perk"><strong>Try it in chat</strong><span>Tell us face shape, budget, PIN &mdash; we do the rest</span></div>
+    </section>
+
+    <section class="frames" id="frames">
+      <div class="section-head">
+        <div>
+          <span class="eyebrow">Colors by Lenskart</span>
+          <h2>Frames people are loving</h2>
+        </div>
+        <p class="section-note">Live from our catalogue &middot; ask the AI stylist to find your fit</p>
+      </div>
+      <div class="grid" id="product-grid" aria-live="polite">
+        <div class="product-card skeleton-card"></div>
+        <div class="product-card skeleton-card"></div>
+        <div class="product-card skeleton-card"></div>
+        <div class="product-card skeleton-card"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>&copy; Lenskart Fast Shop demo</span>
+    <span>Frames, lenses and prices checked live at checkout.</span>
+  </footer>
+
+  <button id="chat-toggle" class="chat-toggle" type="button" aria-expanded="false" aria-controls="chat-panel" aria-label="Open Fast Shop AI chat">
+    <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v7A2.5 2.5 0 0 1 17.5 15H10l-4.5 4v-4H6.5A2.5 2.5 0 0 1 4 12.5z" fill="currentColor"/></svg>
+    <span class="chat-toggle-label">Ask AI</span>
+  </button>
+
+  <section id="chat-panel" class="chat-panel chat-closed" aria-label="Lenskart Fast Shop AI" hidden>
+    <header class="chat-head">
+      <div class="chat-title">
+        <span class="brand-mark small" aria-hidden="true"></span>
+        <div>
+          <strong>Fast Shop AI</strong>
+          <span class="chat-status">Shopping assistant</span>
+        </div>
+      </div>
+      <div class="chat-tools">
+        <label class="sr-only" for="profile-select">Customer profile</label>
+        <select id="profile-select" aria-label="Customer profile">
+          <option value="" selected>Guest</option>
+          <option value="CUST_DEMO">Demo</option>
+          <option value="CUST_GOLD">Gold</option>
+        </select>
+        <button id="new-chat" class="icon-btn" type="button" title="New chat" aria-label="New chat">&#8635;</button>
+        <button id="chat-close" class="icon-btn" type="button" title="Close" aria-label="Close chat">&times;</button>
+      </div>
+    </header>
+
+    <div id="messages" class="messages" aria-live="polite">
+      <div id="empty" class="empty">
+        <h2>Hi, I'm your Fast Shop stylist</h2>
+        <p>Tell me your budget, frame style, lens type, delivery PIN and date &mdash; I'll check live stock and prices.</p>
+        <div id="samples" class="samples">
+          <button type="button" data-prompt="Just 1 pair of black frames — is Gold worth it?">Just 1 pair of black frames — is Gold worth it? &rarr;</button>
+          <button type="button" data-prompt="Black rectangle frames, wide, full rim, under ₹2,000, zero power, deliver by Friday to 411001.">Black rectangle frames, wide, full rim, under ₹2,000, zero power, PIN 411001 &rarr;</button>
+          <button type="button" data-prompt="Any offers active right now?">Any offers active right now? &rarr;</button>
+        </div>
+      </div>
+    </div>
+
+    <form id="composer" class="composer" autocomplete="off">
+      <textarea id="input" rows="1" placeholder="Ask about frames, lenses, budget, delivery…" aria-label="Message"></textarea>
+      <button id="send" type="submit" aria-label="Send">Send</button>
+    </form>
+  </section>
+
+  <script>
+    (function () {
+      const COLORS = {
+        black: '#1c1c1c', brown: '#6f4423', tortoise: '#7b4a24', blue: '#2a5bd7',
+        gold: '#c9a227', silver: '#9aa3ad', grey: '#6b7280', gray: '#6b7280',
+        gunmetal: '#4b5563', green: '#2f6f4e', red: '#c0392b', pink: '#d96c8c',
+        transparent: '#cbd5e1', clear: '#cbd5e1', white: '#e5e7eb',
+        purple: '#7c3aed', orange: '#e67e22', yellow: '#e0b400', rose: '#b76e79'
+      };
+      function colorOf(name) {
+        const s = String(name || '').toLowerCase();
+        for (const k of Object.keys(COLORS)) if (s.includes(k)) return COLORS[k];
+        return '#1c1c1c';
+      }
+      function glassesSvg(shape, colorName) {
+        const c = colorOf(colorName);
+        const s = String(shape || '').toLowerCase();
+        let lenses = '';
+        if (s.includes('round')) {
+          lenses = `<circle cx="82" cy="74" r="42" stroke-width="9" fill="rgba(255,255,255,.55)"/><circle cx="238" cy="74" r="42" stroke-width="9" fill="rgba(255,255,255,.55)"/>`;
+        } else if (s.includes('cat')) {
+          lenses = `<path d="M26 58 Q70 30 140 52 Q146 108 84 114 Q30 114 26 58Z" stroke-width="9" fill="rgba(255,255,255,.55)"/><path d="M294 58 Q250 30 180 52 Q174 108 236 114 Q290 114 294 58Z" stroke-width="9" fill="rgba(255,255,255,.55)"/>`;
+        } else if (s.includes('aviator')) {
+          lenses = `<path d="M28 46 Q80 40 140 48 Q134 112 82 116 Q32 112 28 46Z" stroke-width="9" fill="rgba(255,255,255,.55)"/><path d="M292 46 Q240 40 180 48 Q186 112 238 116 Q288 112 292 46Z" stroke-width="9" fill="rgba(255,255,255,.55)"/>`;
+        } else if (s.includes('oval')) {
+          lenses = `<ellipse cx="82" cy="74" rx="50" ry="36" stroke-width="9" fill="rgba(255,255,255,.55)"/><ellipse cx="238" cy="74" rx="50" ry="36" stroke-width="9" fill="rgba(255,255,255,.55)"/>`;
+        } else if (s.includes('square')) {
+          lenses = `<rect x="24" y="36" width="118" height="80" rx="14" stroke-width="9" fill="rgba(255,255,255,.55)"/><rect x="178" y="36" width="118" height="80" rx="14" stroke-width="9" fill="rgba(255,255,255,.55)"/>`;
+        } else {
+          lenses = `<rect x="26" y="44" width="116" height="68" rx="26" stroke-width="9" fill="rgba(255,255,255,.55)"/><rect x="178" y="44" width="116" height="68" rx="26" stroke-width="9" fill="rgba(255,255,255,.55)"/>`;
+        }
+        return `<svg viewBox="0 0 320 150" class="product-glasses" aria-hidden="true"><g fill="none" stroke="${c}" stroke-linecap="round" stroke-linejoin="round">${lenses}<path d="M140 64 Q160 50 180 64" stroke-width="9"/><path d="M26 60 L6 44" stroke-width="8"/><path d="M294 60 L314 44" stroke-width="8"/></g></svg>`;
+      }
+      function esc(t) {
+        return String(t || '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      }
+      function renderProducts(products) {
+        const grid = document.getElementById('product-grid');
+        if (!grid) return;
+        if (!products.length) {
+          grid.innerHTML = '<p class="section-note">Catalogue is loading — ask the AI stylist for frames.</p>';
+          return;
+        }
+        grid.innerHTML = '';
+        products.forEach((p, i) => {
+          const card = document.createElement('article');
+          card.className = 'product-card';
+          card.innerHTML = `
+            <div class="product-art" style="background:${['#fff6c9','#eef4ff','#f6efe6','#eefaf3'][i % 4]}">${glassesSvg(p.shape, p.color)}</div>
+            <div class="product-body">
+              <span class="product-brand">${esc(p.brand || 'Lenskart')} &middot; ${esc(p.classification === 'sunglasses' ? 'Sunglasses' : 'Eyeglasses')}</span>
+              <h3 class="product-title">${esc(p.title)}</h3>
+              <div class="product-meta">${esc(p.shape)} &middot; ${esc(p.color)} &middot; ${esc(p.type)}</div>
+              <div class="product-foot">
+                <strong class="product-price">${esc(p.price_label)}</strong>
+                <button class="product-cta" type="button">Ask AI &rarr;</button>
+              </div>
+            </div>`;
+          const prompt = `Show me frames like ${p.brand ? p.brand + ' ' : ''}${p.shape} in ${p.color}, ${p.type}, ${p.size} size.`;
+          card.querySelector('.product-cta').addEventListener('click', () => {
+            if (window.openFastShop) window.openFastShop(prompt);
+          });
+          grid.appendChild(card);
+        });
+      }
+      fetch('/api/featured')
+        .then((r) => r.ok ? r.json() : { products: [] })
+        .then((d) => renderProducts(d.products || []))
+        .catch(() => renderProducts([]));
+    })();
+  </script>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

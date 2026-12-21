@@ -1,0 +1,44 @@
+services:
+  app:
+    build: .
+    image: surecart:local
+    env_file:
+      - .env
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # Load or replace the catalog from the CSV in the repo root:
+  #   docker compose run --rm seed
+  # then restart the app so its catalog cache refreshes.
+  seed:
+    build: .
+    image: surecart:local
+    profiles: ["seed"]
+    env_file:
+      - .env
+    volumes:
+      - ./:/data:ro
+    command: ["python", "db/seed.py", "--csv", "/data/${CATALOG_CSV:-odin_synthetic_customers_real_catalog.csv}"]
+
+  # Build the 757-frame try-on dataset (cutout + lens-mask PNGs, measurements,
+  # Supabase frame_* tables):
+  #   docker compose run --rm frames
+  frames:
+    build:
+      context: .
+      target: frames
+    image: surecart:frames
+    profiles: ["frames"]
+    env_file:
+      - .env
+    volumes:
+      - ./frontend/public/frames:/app/frontend/public/frames
+      - ./.cache:/app/.cache
+    command: ["python", "db/build_frame_catalog.py", "--workers", "4"]

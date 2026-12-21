@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0e0d12" />
+    <title>Lenskart Fast Shop — Mirror & AI Stylist</title>
+    <link rel="preload" href="/api/frames?lite=1" as="fetch" crossorigin />
+    <link rel="preload" href="/mediapipe/vision_wasm_internal.js" as="script" crossorigin="anonymous" />
+    <script>
+      // Start the face tracker downloads with the HTML, before the app bundle runs.
+      // TryOn.tsx picks these responses up so the bytes are read once.
+      window.__trackerPrefetch = {};
+      [
+        "/mediapipe/vision_wasm_internal.wasm.gz",
+        "/mediapipe/face_landmarker.task.gz",
+      ].forEach(function (url) {
+        try {
+          window.__trackerPrefetch[url] = fetch(url, {
+            mode: "cors",
+            credentials: "same-origin",
+          });
+        } catch (e) {}
+      });
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

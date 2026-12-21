@@ -1,0 +1,27 @@
+# Practice dataset stays out of Git (hidden-set safety)
+*.csv
+*.zip
+odin_synthetic_customers_real_catalog/
+
+# Local env
+.env
+.env.local
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Frame pipeline image cache
+.cache/
+
+# Frontend debug build
+frontend/dist-debug/
+
+# Local assistant workspace memory
+.mlai/
