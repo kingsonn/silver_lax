@@ -41,6 +41,14 @@ jobs:
           docker push "$IMAGE:$GITHUB_SHA"
           docker push "$IMAGE:latest"
 
+      - name: Smoke test image
+        run: |
+          docker run -d --name smoke -p 8000:8000 "$IMAGE:$GITHUB_SHA"
+          sleep 10
+          docker logs smoke || true
+          docker ps -a
+          docker rm -f smoke
+
       - name: Update Container App
         run: |
           if az containerapp show -n "$APP_NAME" -g "$RESOURCE_GROUP" >/dev/null 2>&1; then
