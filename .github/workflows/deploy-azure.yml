@@ -36,7 +36,7 @@ jobs:
 
       - name: Build and push image
         run: |
-          docker build --platform linux/amd64 \
+          docker build --platform linux/amd64 --target runtime \
             -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" .
           docker push "$IMAGE:$GITHUB_SHA"
           docker push "$IMAGE:latest"
@@ -44,10 +44,12 @@ jobs:
       - name: Smoke test image
         run: |
           docker run -d --name smoke -p 8000:8000 "$IMAGE:$GITHUB_SHA"
-          sleep 10
+          sleep 8
           docker logs smoke || true
-          docker ps -a
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8000/healthz || true)
           docker rm -f smoke
+          echo "healthz=$code"
+          test "$code" = "200" -o "$code" = "503"
 
       - name: Update Container App
         run: |
