@@ -1,4 +1,5 @@
 """SureCart API — multi-turn agent, legacy single-shot skills, traces, UI."""
+import gzip
 import json
 import queue
 import threading
@@ -114,23 +115,65 @@ _FRAMES: list[dict] | None = None
 _FRAMES_LOADED_AT = 0.0
 _FRAMES_TTL = 300.0
 _FRAMES_LOCK = threading.Lock()
+_FRAMES_FAIL_AT = 0.0
+_FRAMES_FAIL_COOLDOWN = 15.0
+_FRAMES_SNAPSHOT = APP_ROOT / ".cache" / "frames-snapshot.json.gz"
+
+
+def _snapshot_write(records: list[dict]) -> None:
+    try:
+        _FRAMES_SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _FRAMES_SNAPSHOT.with_suffix(".tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+            json.dump(records, fh)
+        tmp.replace(_FRAMES_SNAPSHOT)
+    except OSError:
+        pass
+
+
+def _snapshot_read() -> list[dict] | None:
+    try:
+        with gzip.open(_FRAMES_SNAPSHOT, "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, list) and data else None
+    except (OSError, ValueError):
+        return None
 
 
 def _frames() -> list[dict]:
-    global _FRAMES, _FRAMES_LOADED_AT
+    global _FRAMES, _FRAMES_LOADED_AT, _FRAMES_FAIL_AT
     now = time.monotonic()
-    if _FRAMES is not None and now - _FRAMES_LOADED_AT < _FRAMES_TTL:
+    if _FRAMES is not None and (
+        now - _FRAMES_LOADED_AT < _FRAMES_TTL
+        or now - _FRAMES_FAIL_AT < _FRAMES_FAIL_COOLDOWN
+    ):
         return _FRAMES
     with _FRAMES_LOCK:
         now = time.monotonic()
-        if _FRAMES is not None and now - _FRAMES_LOADED_AT < _FRAMES_TTL:
+        if _FRAMES is not None and (
+            now - _FRAMES_LOADED_AT < _FRAMES_TTL
+            or now - _FRAMES_FAIL_AT < _FRAMES_FAIL_COOLDOWN
+        ):
             return _FRAMES
-        with db.pool().connection() as conn:
-            rows = conn.execute(
-                "select record from frame_profiles order by sku_id"
-            ).fetchall()
-        _FRAMES = [row[0] for row in rows]
-        _FRAMES_LOADED_AT = time.monotonic()
+        try:
+            with db.pool().connection(timeout=5) as conn:
+                rows = conn.execute(
+                    "select record from frame_profiles order by sku_id"
+                ).fetchall()
+            records = [row[0] for row in rows]
+            if not records:
+                raise RuntimeError("frame_profiles is empty")
+            _FRAMES = records
+            _FRAMES_LOADED_AT = now
+            _snapshot_write(records)
+        except Exception:
+            _FRAMES_FAIL_AT = time.monotonic()
+            if _FRAMES is None:
+                _FRAMES = _snapshot_read()
+                if _FRAMES is not None:
+                    _FRAMES_LOADED_AT = time.monotonic()
+            if _FRAMES is None:
+                raise
     return _FRAMES
 
 

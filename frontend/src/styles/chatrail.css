@@ -435,6 +435,9 @@
 .rail-kv > div { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 8px; }
 .rail-kv dt { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .rail-kv dd { margin: 0; font-size: .82rem; line-height: 1.4; color: var(--text); }
+.cart-kv > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.cart-kv dt { font-size: .82rem; text-transform: none; letter-spacing: 0; color: var(--text); }
+.cart-kv dd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
 .rail-totals {
   display: flex;

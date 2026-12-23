@@ -321,7 +321,9 @@ def turn_system_prompt() -> str:
         "stage. Reply with ONE JSON object and nothing else.\n"
         "Schema (use null / empty arrays for absent values):\n"
         "{\n"
-        '  "act": "BROWSE|REFINE_DELTA|CHECK_FACT|ORDER|CONFIRM|CLARIFY|CHITCHAT|CANCEL",\n'
+        '  "act": "BROWSE|REFINE_DELTA|CHECK_FACT|ORDER|CONFIRM|CLARIFY|CHITCHAT|CANCEL|CART",\n'
+        '  "cart_op": "add|view|remove|clear|checkout|multi_buy|apply_rx|set_lens|null",\n'
+        '  "cart_qty": int|null, "cart_all": bool, "cart_selector": string|null,\n'
         '  "scope_op": "REPLACE_SEARCH|NARROW_SEARCH|CLEAR_FILTER|NONE",\n'
         '  "fact_target": "delivery_eta|stock|price_quote|rx_compat|offers|null",\n'
         '  "occasion_nodes": [ids], "vibe_nodes": [ids], "functional_nodes": [ids],\n'
@@ -336,8 +338,11 @@ def turn_system_prompt() -> str:
         '"pastel_intensity":{"min":..,"max":..}, "aspect_ratio":{"min":..,"max":..}, '
         '"frame_width_mm":{"min":..,"max":..}, "relative_deltas":["thinner_rim"]},\n'
         '  "user_patch": {"pincode":"6 digits","city":..,"rx_mode":"ZERO_POWER|PRESCRIPTION",'
-        '"budget_inr":number,"deadline_days":int,"selected_sku":"SYN-..."},\n'
+        '"budget_inr":number,"deadline_days":int,"delivery_flexible":bool,'
+        '"selected_sku":"SYN-..."},\n'
         '  "explicit_keeps": [filter keys the user said to keep],\n'
+        '  "remove_filters": [filter keys the user asked to remove, e.g. frame_color],\n'
+        '  "remove_values": {"frame_shape":["square"]} (specific values to drop),\n'
         '  "reply_summary": "one short sentence in the user\'s language"\n'
         "}\n"
         f"VALID_SHAPES: {v['shapes']}\n"
@@ -355,6 +360,45 @@ def turn_system_prompt() -> str:
         "fields. Do NOT reduce them to one exact colour/shape string.\n"
         "- A new style/occasion ask is act BROWSE + scope_op REPLACE_SEARCH "
         "(clear old shape/colour filters) unless the user says to keep something.\n"
+        "- Stacking vs editing inside an existing search: when the user adds a "
+        "dimension ('also blue', 'show me something blue in color', 'and thinner "
+        "rims') use act REFINE_DELTA + scope_op NARROW_SEARCH and fill only the "
+        "new dimension; other active filters stay. When the user changes a "
+        "dimension ('change the frame to circular', 'make it black instead', "
+        "'not square anymore, round') use act REFINE_DELTA + NARROW_SEARCH and "
+        "return only the new value for that key so the old value of that key is "
+        "replaced while other filters stay. 'only round frames' clears the rest: "
+        "REPLACE_SEARCH with just the named fields.\n"
+        "- Removing: 'remove the colour filter' -> act REFINE_DELTA + scope_op "
+        "CLEAR_FILTER + remove_filters ['frame_color']; 'not blue' -> "
+        "remove_values {'frame_color':['blue']}; pure 'clear all filters' -> "
+        "CLEAR_FILTER with empty remove_filters/remove_values. Negated values "
+        "('not square', 'without blue') must NOT be put in frame_shape/frame_color.\n"
+        "- Delivery edits in an active order: 'change the delivery to weekend' / "
+        "'delivery in 2 days' / 'delivery by Friday' -> act ORDER, user_patch "
+        "deadline_days = days from today (weekend = days until Saturday, 0-60); "
+        "'change delivery to anytime / no hurry / flexible' -> act ORDER, "
+        "user_patch delivery_flexible=true. These are edits, never CHECK_FACT; a "
+        "leading 'no' before such an edit is a correction, not a refusal.\n"
+        "- Shopping bag vs direct order: 'add this to my bag/cart', 'put this "
+        "frame in my cart', 'add the frame I'm wearing to the bag' -> act CART, "
+        "cart_op add. 'show my cart/bag' -> CART view. 'remove the round one / "
+        "item 2 from my cart' -> CART remove with cart_selector. 'clear my bag' "
+        "-> CART clear. 'checkout / place the order for everything in my cart / "
+        "'finalize my bag' -> CART checkout. 'I want to buy two frames' / 'order "
+        "3 pairs' -> CART multi_buy with cart_qty N (the frames get added to the "
+        "bag one by one, then checked out together). 'apply this prescription to "
+        "all items in the cart' -> CART apply_rx with cart_all true. 'change "
+        "item 2 to blue-cut' / 'make all lenses zero power' -> CART set_lens. "
+        "Adding to bag is NOT ordering: do not use ORDER unless the user says "
+        "to order/buy this frame right now. During cart checkout, a prescription "
+        "(SPH/CYL/AXIS/PD) or 'zero power' or a PIN or a delivery day is an "
+        "answer to the pending question, not a new search.\n"
+        "- Unknown pop-culture / celebrity / character / aesthetic references "
+        "('barbie girl look', 'harry potter', 'like a K-pop idol', any person or "
+        "vibe not in ALIASES): infer the visual style yourself (shapes, colours, "
+        "materials, rim thickness, vibe nodes) and write a short reply_summary; "
+        "never refuse because it is not in the ontology.\n"
         "- Only use act ORDER when the user wants to buy this specific frame now; "
         "CHECK_FACT for delivery/stock/price/offers/Rx questions; CHITCHAT otherwise.\n"
         "- A delivery question ('will this deliver to Mumbai?') is CHECK_FACT with "

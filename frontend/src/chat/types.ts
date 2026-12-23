@@ -85,11 +85,14 @@ export type LensSuggestion = {
 };
 
 export type LineItem = {
+  id?: string;
+  num?: number;
   sku_id?: string;
   title?: string;
   wearer_label?: string;
   lens_type?: string;
   lens_label?: string;
+  rx_summary?: string | null;
   qty?: number;
   total_paise?: number;
   image_url?: string | null;

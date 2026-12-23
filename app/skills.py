@@ -88,9 +88,17 @@ def get_pin(pincode):
         cache = {}
         _CACHE["pins"] = (now, cache)
     if pincode not in cache:
-        cache[pincode] = db.one(
-            "select pincode, zone, serviceable, min_days, max_days from pin_eta "
-            "where pincode=%s", [pincode])
+        try:
+            row = db.one(
+                "select pincode, zone, serviceable, min_days, max_days from pin_eta "
+                "where pincode=%s", [pincode])
+        except Exception:
+            # Never cache a failed lookup: a transient DB blip must not turn a
+            # valid saved PIN into "unserviceable" for the next 5 minutes.
+            return None
+        if row is not None:
+            cache[pincode] = row
+        return row
     return cache[pincode]
 
 
@@ -248,7 +256,8 @@ def skill_intent_compile(message, trace, *, session_cost_paise=0,
     trace.stage("intent", "Understanding your request")
     slots = intent.parse(message, today=today)
     llm_meta = None
-    use_llm = (allow_llm and not is_llm_fast_path(message, slots)) \
+    use_llm = (allow_llm and not is_llm_fast_path(message, slots)
+               and intent.needs_llm(slots)) \
         or force_llm_fail is not None
     if use_llm and force_llm_fail is None:
         # fast_path stays 0-LLM; natural language always goes to the compiler
@@ -1072,7 +1081,7 @@ def run_session(query: str, pincode: str | None = None):
         p = prices.get(cand["sku_id"]) or {}
         if p.get("error"):
             continue
-        if budget is None or p["total_paise"] <= budget:
+        if budget is None or (p.get("subtotal_paise") or p["total_paise"]) <= budget:
             feasible.append((cand, p))
     if not feasible:
         return {"status": "CLARIFY",

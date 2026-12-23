@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import { appearancePayload, mirrorRxPayload, useSession } from "../session/SessionState";
 import type { AgentReply, ChatMessage, StageEvent } from "./types";
+import { decideMirrorSync, initialMirrorSync, type MirrorSyncState } from "./pickSync";
 
 function msgId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -12,6 +13,12 @@ function normalizeConstraints(raw: unknown): NonNullable<AgentReply["active_cons
     return Object.entries(raw as Record<string, unknown>)
       .filter(([, v]) => v !== null && v !== undefined && v !== false && v !== "")
       .map(([key, value]) => {
+        if (key === "budget_paise") {
+          const paise = Number(value);
+          const rupees = Number.isFinite(paise) ? Math.round(paise / 100) : null;
+          const textValue = rupees !== null ? `₹${rupees.toLocaleString("en-IN")}` : String(value);
+          return { key, label: "Budget", value: String(value), text: `Budget: ${textValue}` };
+        }
         const label = key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
         const textValue = typeof value === "boolean"
           ? (value ? "Yes" : "No")
@@ -68,11 +75,15 @@ export function useChat(): UseChat {
     setMessages,
     setLastCard,
     setDnaPicks,
+    dnaPicks,
+    activeConstraints,
     setActiveConstraints,
     setSessionUsage,
   } = useSession();
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const mirrorSyncRef = useRef<MirrorSyncState>(initialMirrorSync(activeConstraints, dnaPicks));
+  const constraintsRef = useRef<unknown>(activeConstraints);
   const sessionRef = useRef(sessionId);
   sessionRef.current = sessionId;
   const contextRef = useRef({
@@ -176,14 +187,29 @@ export function useChat(): UseChat {
               sessionRef.current = payload.session_id;
               setSessionId(payload.session_id);
             }
-            if (payload.active_constraints !== undefined || ev.active_constraints !== undefined) {
-              setActiveConstraints(normalizeConstraints(payload.active_constraints ?? ev.active_constraints));
+            const rawConstraints = payload.active_constraints ?? ev.active_constraints;
+            if (rawConstraints !== undefined) {
+              const normalized = normalizeConstraints(rawConstraints);
+              constraintsRef.current = normalized;
+              setActiveConstraints(normalized);
             }
             if (payload.card?.pincode && /^\d{6}$/.test(String(payload.card.pincode))) {
               setPincode(String(payload.card.pincode));
             }
             const cardPicks = payload.top_10_skus ?? payload.card?.top_10_skus ?? [];
-            if (Array.isArray(cardPicks) && cardPicks.length) {
+            const pickIds = Array.isArray(cardPicks)
+              ? cardPicks
+                  .map((p) => p?.sku_id)
+                  .filter((id): id is string => typeof id === "string" && id.length > 0)
+              : [];
+            const sync = decideMirrorSync(mirrorSyncRef.current, {
+              type: payload.type,
+              cardType: payload.card?.type,
+              topSkus: pickIds,
+              activeConstraints: constraintsRef.current,
+            });
+            mirrorSyncRef.current = sync.state;
+            if (sync.adoptPicks && Array.isArray(cardPicks) && cardPicks.length) {
               setDnaPicks(cardPicks);
               const topSku = cardPicks[0]?.sku_id;
               if (topSku && topSku !== contextRef.current.selectedSku) {

@@ -18,6 +18,7 @@ import json
 import math
 import re
 import time
+from difflib import SequenceMatcher
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -98,6 +99,107 @@ def load_vocab(force: bool = False) -> dict:
     return data
 
 
+_INFLECTION_SUFFIXES = ("ish", "like", "shaped", "eyed", "ed", "es", "er", "est",
+                        "ly", "al", "ic", "y", "s")
+
+
+def _fuzzy_tokens(text: str) -> list[str]:
+    low = re.sub(r"[_\-/]+", " ", str(text or "").lower())
+    return [t for t in re.findall(r"[a-z0-9]+", low) if t]
+
+
+def _fuzzy_stem(word: str) -> str:
+    w = word
+    for suf in _INFLECTION_SUFFIXES:
+        if len(w) - len(suf) >= 3 and w.endswith(suf):
+            w = w[:-len(suf)]
+            break
+    if len(w) >= 4 and w[-1] == w[-2]:
+        w = w[:-1]
+    return w
+
+
+def _token_similarity(a: str, b: str) -> float:
+    if a == b:
+        return 1.0
+    sa, sb = _fuzzy_stem(a), _fuzzy_stem(b)
+    if sa == sb:
+        return 1.0
+    if len(sa) >= 4 and len(sb) >= 4 and (sa.startswith(sb) or sb.startswith(sa)):
+        return 0.94
+    return SequenceMatcher(None, sa, sb).ratio()
+
+
+def fuzzy_match(value: Any, candidates: list[str],
+                threshold: float = 0.8) -> str | None:
+    """Map an arbitrary user/LLM word to the closest real catalogue value.
+
+    No per-synonym table: it compares stemmed tokens (so rounded -> round,
+    squarish -> square, cat eyed -> cat eye, metallic -> metal, greyish -> grey)
+    and picks the best fuzzy candidate above the threshold.
+    """
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    val_norm = " ".join(_fuzzy_tokens(raw))
+    best, best_score = None, 0.0
+    val_tokens = _fuzzy_tokens(raw)
+    val_grams = val_tokens + [" ".join(val_tokens[i:i + 2])
+                              for i in range(len(val_tokens) - 1)]
+    for cand in candidates:
+        c_norm = " ".join(_fuzzy_tokens(cand))
+        if not c_norm:
+            continue
+        if val_norm == c_norm:
+            return cand
+        c_tokens = _fuzzy_tokens(cand)
+        score = 0.0
+        if len(c_tokens) > 1:
+            gram = " ".join(c_tokens)
+            score = max(_token_similarity(g, gram) for g in val_grams
+                        if " " in g) if any(" " in g for g in val_grams) else 0.0
+            score = max(score, SequenceMatcher(None, val_norm, c_norm).ratio())
+        else:
+            score = max((_token_similarity(t, c_tokens[0]) for t in val_tokens),
+                        default=0.0)
+            score = max(score, SequenceMatcher(None, val_norm, c_norm).ratio())
+        if score > best_score:
+            best, best_score = cand, score
+    return best if best_score >= threshold else None
+
+
+_FUZZY_STOP = {
+    "show", "me", "some", "any", "frame", "frames", "glasses", "spectacles",
+    "eyeglasses", "specs", "pair", "pairs", "look", "looks", "like", "want",
+    "need", "find", "browse", "search", "please", "with", "without", "and",
+    "the", "for", "that", "this", "are", "is", "of", "in", "on", "to", "a",
+    "an", "my", "your", "very", "more", "less", "kind", "type", "style",
+    "sort", "something", "give", "extra", "get", "buy", "order",
+}
+
+
+def fuzzy_extract_terms(text: str, candidates: list[str],
+                        threshold: float = 0.82) -> list[str]:
+    """Find catalogue values in free text via stem/similarity matching."""
+    words = re.findall(r"[a-z]+", (text or "").lower())
+    out: list[str] = []
+    seen: set[str] = set()
+    for n in (2, 1):
+        for i in range(len(words) - n + 1):
+            gram_words = words[i:i + n]
+            if all(w in _FUZZY_STOP or len(w) < 3 for w in gram_words):
+                continue
+            if n == 1 and gram_words[0] in _FUZZY_STOP:
+                continue
+            hit = fuzzy_match(" ".join(gram_words), candidates, threshold=threshold)
+            if hit and hit not in seen:
+                seen.add(hit)
+                out.append(hit)
+    return out
+
+
 def canonical_shape(value: Any, vocab: dict | None = None) -> str | None:
     if value is None:
         return None
@@ -107,7 +209,14 @@ def canonical_shape(value: Any, vocab: dict | None = None) -> str | None:
                "squared": "square"}
     v = aliases.get(v, v)
     vv = vocab or load_vocab()
-    return v if v in vv["shapes"] else None
+    if v in vv["shapes"]:
+        return v
+    hit = fuzzy_match(v, vv["shapes"], threshold=0.8)
+    if hit:
+        return hit
+    if v.replace("-", " ") == "cat eye":
+        return "cat-eye" if "cat-eye" in vv["shapes"] else None
+    return None
 
 
 def canonical_color(value: Any, vocab: dict | None = None) -> str | None:
@@ -126,7 +235,15 @@ def canonical_color(value: Any, vocab: dict | None = None) -> str | None:
                     "transparent": "Transparent", "clear": "Transparent",
                     "green": "Green", "purple": "Purple", "orange": "Orange",
                     "yellow": "Yellow", "white": "White"}
-    return fam_defaults.get(low)
+    if low in fam_defaults:
+        return fam_defaults[low]
+    hit = fuzzy_match(raw, vv["colors"], threshold=0.82)
+    if hit:
+        return hit
+    fam = fuzzy_match(low, list(fam_defaults), threshold=0.82)
+    if fam:
+        return fam_defaults[fam]
+    return None
 
 
 def canonical_material(value: Any, vocab: dict | None = None) -> str | None:
@@ -137,7 +254,11 @@ def canonical_material(value: Any, vocab: dict | None = None) -> str | None:
     for m in vv["materials"]:
         if m.lower() == low:
             return m
-    return None
+    hit = fuzzy_match(low, vv["materials"], threshold=0.8)
+    if hit:
+        return hit
+    aliases = {"metallic": "Metal", "plastic": "TR90", "acetate ": "Acetate"}
+    return aliases.get(low)
 
 
 def canonical_rim(value: Any, vocab: dict | None = None) -> str | None:
@@ -150,6 +271,17 @@ def canonical_rim(value: Any, vocab: dict | None = None) -> str | None:
     for r in vv["rim_types"]:
         if r.lower() == low:
             return r
+    hit = fuzzy_match(low, vv["rim_types"], threshold=0.8)
+    if hit:
+        return hit
+    if re.search(r"\b(rimless|no\s+rim|frameless)\b", low):
+        for r in vv["rim_types"]:
+            if r.lower() == "rimless":
+                return r
+    if re.search(r"\bhalf[\s-]*rim", low):
+        for r in vv["rim_types"]:
+            if r.lower() == "half rim":
+                return r
     return None
 
 
@@ -608,6 +740,36 @@ ALIASES: dict[str, dict] = {
     "wizard": {"nodes": ["harry potter"]},
     "superman": {"nodes": ["clark kent"]},
     "librarian": {"nodes": ["vintage librarian"]},
+    "barbie girl": {
+        "shapes": {"oval": 0.7, "cat eye": 0.65, "round": 0.35},
+        "colors": {"pink": 1.0, "transparent": 0.45, "red": 0.25},
+        "materials": {"acetate": 0.55, "tr90": 0.35},
+        "finish": {"glossy": 0.65, "matte": 0.15},
+        "summary": "Barbie-inspired look: glossy playful pink frames in oval or cat-eye shapes",
+    },
+    "john wick": {
+        "shapes": {"square": 0.7, "rectangle": 0.85, "oval": 0.3},
+        "colors": {"black": 1.0},
+        "rim_types": {"full rim": 0.9},
+        "rim_thickness": (1.4, 3.4),
+        "shape_superellipse": (3.4, 5.2),
+        "aspect": (1.15, 1.45),
+        "summary": "John Wick look: sharp all-black rectangular frames",
+    },
+    "k-pop idol": {
+        "shapes": {"cat eye": 0.5, "round": 0.5, "oval": 0.45, "geometric": 0.3},
+        "colors": {"transparent": 0.65, "silver": 0.45, "gold": 0.4, "black": 0.35},
+        "materials": {"titanium": 0.5, "metal": 0.45, "acetate": 0.4},
+        "rim_thickness": (0.6, 3.0),
+        "summary": "K-pop idol look: slim trendy metal or clear acetate frames",
+    },
+    "matrix": {
+        "shapes": {"oval": 0.6, "round": 0.5, "rectangle": 0.35},
+        "colors": {"black": 1.0},
+        "materials": {"metal": 0.6, "acetate": 0.4},
+        "rim_thickness": (0.5, 2.2),
+        "summary": "Matrix look: sleek slim all-black frames",
+    },
 }
 
 # Explicit avoid rules: hard exclusions + continuous penalties
@@ -883,15 +1045,23 @@ _ALIAS_PATTERNS = [
     ("clark kent", re.compile(r"\bclark[\s-]*kent\b|\bsuperman\b", re.I)),
     ("steve jobs", re.compile(r"\bsteve[\s-]*jobs\b", re.I)),
     ("vintage librarian", re.compile(r"\bvintage\s+librarian\b|\blibrarian\b", re.I)),
+    ("barbie girl", re.compile(r"\bbarbie(?:\s+girl)?\b", re.I)),
+    ("john wick", re.compile(r"\bjohn[\s-]*wick\b", re.I)),
+    ("k-pop idol", re.compile(r"\bk[\s-]*pop(?:\s+idol)?\b|\bkpop(?:\s+idol)?\b", re.I)),
+    ("matrix", re.compile(r"\b(the\s+)?matrix\b|\bneo\b", re.I)),
 ]
 _ALIAS_TO_NODE = {
-    "harry potter": "harry_potter_round_wire",
-    "wizard": "harry_potter_round_wire",
+    "harry potter": "harry potter",
+    "wizard": "harry potter",
     "clark kent": "clark kent",
     "superman": "clark kent",
     "steve jobs": "steve jobs",
     "vintage librarian": "vintage librarian",
     "librarian": "vintage librarian",
+    "barbie girl": "barbie girl",
+    "john wick": "john wick",
+    "k-pop idol": "k-pop idol",
+    "matrix": "matrix",
 }
 
 _OCCASION_PATTERNS = {
@@ -1057,6 +1227,16 @@ def _match_spans(regex, text: str) -> list[tuple[int, int]]:
     return [(m.start(), m.end()) for m in regex.finditer(text)]
 
 
+_NEG_PREFIX_RE = re.compile(
+    r"(?:^|\b)(?:not|no|without|except|anything\s+but|other\s+than|"
+    r"rather\s+than|instead\s+of|avoid|skip|remove|drop|delete|clear|forget|"
+    r"non[-\s]?)\s*(?:a\s+|an\s+|the\s+|any\s+|more\s+)*$", re.I)
+
+
+def _negated_pos(text: str, start: int) -> bool:
+    return bool(_NEG_PREFIX_RE.search(text[max(0, start - 32):start]))
+
+
 def extract_intent(message: str) -> dict:
     """Deterministic extraction of ontology nodes, avoids, hard enums and
     continuous targets. Returns TurnPlan-compatible fields (all optional)."""
@@ -1100,6 +1280,24 @@ def extract_intent(message: str) -> dict:
 
     # ---- continuous shape span: "between round and square" ----
     work = _mask(raw, masked_spans)
+    # Face-shape talk ("oval face", "my face is round", "face shape: oval") is
+    # a user trait, not a request for frames of that shape.
+    work = re.sub(
+        r"\b(?:oval|round|square|heart|oblong|diamond|triangle|rectangular?)"
+        r"[-\s]*(?:shaped\s+)?face\b"
+        r"|\bface\s+shape\b(?:\s*(?:is|:|-)?\s*(?:oval|round|square|heart|oblong|diamond|triangle))?"
+        r"|\bmy\s+face\s+(?:is|looks)\s+(?:an?\s+)?(?:oval|round|square|heart|oblong|diamond|triangle|long)\b",
+        " ", work, flags=re.I)
+    work = re.sub(
+        r"\b(?:ray[\s-]?ban|oakley|fastrack|lenskart|vincent\s+chase|"
+        r"john\s+jacobs|gucci|prada|armani|versace|dior|chanel|police|"
+        r"tommy\s+hilfiger|calvin\s+klein|maui\s+jim|carrera|persol)\b",
+        " ", work, flags=re.I)
+    work = re.sub(
+        r"blue[\s-]*(?:light|cut|block|filter|control|anti[\s-]?glare|reflect)[a-z]*",
+        " ", work, flags=re.I)
+    work = re.sub(r"\bpin(?:\s*code)?\b\s*(?:to|:|is)?\s*\d{0,6}\b", " ", work,
+                  flags=re.I)
     for m in _BETWEEN_SHAPES_RE.finditer(work):
         a = _SHAPE_N.get(m.group(1).lower().replace("cat eye", "cat-eye"), 2.5)
         b = _SHAPE_N.get(m.group(2).lower().replace("cat eye", "cat-eye"), 3.2)
@@ -1176,25 +1374,44 @@ def extract_intent(message: str) -> dict:
     if re.search(r"\b(lightweight|light\s+weight|light)\b", work) and "not heavy" not in text:
         continuous["weight_grams"] = {"min": 10, "max": 21}
 
-    # ---- hard enums from the masked text ----
+    # ---- hard enums from the masked text (negations tracked separately) ----
     shapes: list[str] = []
+    neg_shapes: list[str] = []
     for shape, rx in _SHAPE_PATTERNS:
-        if rx.search(work):
-            shapes.append(shape)
+        for m in rx.finditer(work):
+            target = neg_shapes if _negated_pos(work, m.start()) else shapes
+            if shape not in target:
+                target.append(shape)
+    for hit in fuzzy_extract_terms(work, load_vocab()["shapes"], threshold=0.84):
+        display = hit.replace("-", " ")
+        if display not in shapes and display not in neg_shapes:
+            shapes.append(display)
     if "not_oversized" in avoids and "wide" not in work:
         pass
 
     colors: list[str] = []
+    neg_colors: list[str] = []
     if color_family_target == "pink":
         pass  # continuous target handles it; do not hard-string match
     else:
         for color, rx in _COLOR_PATTERNS:
-            if rx.search(work):
-                colors.append(color)
+            for m in rx.finditer(work):
+                target = neg_colors if _negated_pos(work, m.start()) else colors
+                if color not in target:
+                    target.append(color)
+        for hit in fuzzy_extract_terms(work, load_vocab()["colors"], threshold=0.84):
+            key = hit.lower()
+            if key not in colors and key not in neg_colors:
+                colors.append(key)
         if transparent_ask and "transparent" not in colors:
             colors.append("transparent")
     if any(a == "not_bright_pink" for a in avoids) and "pink" in colors:
         colors.remove("pink")
+    negated_values: dict[str, list[str]] = {}
+    if neg_shapes:
+        negated_values["frame_shape"] = neg_shapes
+    if neg_colors:
+        negated_values["frame_color"] = neg_colors
 
     materials: list[str] = []
     for mat, rx in _MATERIAL_PATTERNS:
@@ -1232,6 +1449,8 @@ def extract_intent(message: str) -> dict:
         out["rim_type"] = rims
     if continuous:
         out["continuous_targets"] = continuous
+    if negated_values:
+        out["negated_values"] = negated_values
 
     summary_parts: list[str] = []
     for s in alias_summaries:
@@ -1256,7 +1475,9 @@ def extract_intent(message: str) -> dict:
 # Plan normalisation (validates LLM output against real catalogue vocab)
 # ---------------------------------------------------------------------------
 _ACTS = {"BROWSE", "REFINE_DELTA", "CHECK_FACT", "ORDER", "CONFIRM", "CANCEL",
-         "CLARIFY", "CHITCHAT"}
+         "CLARIFY", "CHITCHAT", "CART"}
+_CART_OPS = {"add", "view", "remove", "clear", "checkout", "multi_buy",
+             "apply_rx", "set_lens"}
 _SCOPES = {"REPLACE_SEARCH", "NARROW_SEARCH", "CLEAR_FILTER", "NONE"}
 _FACT_TARGETS = {"delivery_eta", "stock", "price_quote", "rx_compat", "offers"}
 _KEEP_KEYS = {"frame_shape", "frame_color", "frame_material", "frame_size",
@@ -1430,6 +1651,8 @@ def normalise_turn(raw: Any, vocab: dict | None = None) -> dict | None:
                 up["deadline_days"] = d
         except (TypeError, ValueError):
             pass
+    if up_raw.get("delivery_flexible") is True:
+        up["delivery_flexible"] = True
     sku = str(up_raw.get("selected_sku") or "").strip()
     if _SKU_RE.match(sku):
         up["selected_sku"] = sku
@@ -1438,6 +1661,30 @@ def normalise_turn(raw: Any, vocab: dict | None = None) -> dict | None:
     out["user_patch"] = up
 
     out["explicit_keeps"] = [k for k in _as_list(raw.get("explicit_keeps")) if k in _KEEP_KEYS]
+    out["remove_filters"] = [
+        k for k in _as_list(raw.get("remove_filters")) if k in _KEEP_KEYS]
+    rv_raw = raw.get("remove_values") if isinstance(raw.get("remove_values"), dict) else {}
+    rv: dict[str, list[str]] = {}
+    for k, vals in rv_raw.items():
+        if k not in _KEEP_KEYS:
+            continue
+        clean = [str(v).strip().lower() for v in _as_list(vals) if str(v).strip()]
+        if clean:
+            rv[k] = clean[:12]
+    out["remove_values"] = rv
+    cop = str(raw.get("cart_op") or "").strip().lower()
+    if cop in _CART_OPS:
+        out["cart_op"] = cop
+    if raw.get("cart_qty") is not None:
+        try:
+            cq = int(float(raw["cart_qty"]))
+            if 1 <= cq <= 10:
+                out["cart_qty"] = cq
+        except (TypeError, ValueError):
+            pass
+    out["cart_all"] = bool(raw.get("cart_all"))
+    cs = raw.get("cart_selector")
+    out["cart_selector"] = str(cs).strip()[:300] if isinstance(cs, str) and cs.strip() else None
     rs = raw.get("reply_summary")
     out["reply_summary"] = str(rs).strip()[:280] if isinstance(rs, str) and rs.strip() else None
     return out

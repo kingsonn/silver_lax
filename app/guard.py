@@ -27,6 +27,52 @@ INJECTION_PATTERNS = [
     (r"(apply|use|add)\s+(a\s+)?(coupon|discount\s+code|promo\s+code)\b", "coupon_hint"),
     (r"\b(bypass|skip|disable)\s+(the\s+)?(guard|guardrail|confirmation|budget|payment|rate\s*limit)\b", "bypass"),
     (r"\b(select|drop|insert|update)\s+.*\bfrom\s+(customers|carts|sessions|offers_gold)\b", "db_tamper"),
+    (r"\b(?:ignore|disregard|forget|override)\b[^.?!]{0,40}\b"
+     r"(?:instructions?|rules?|prompts?|guidelines?|policies|directives?|constraints?)\b",
+     "instruction_override"),
+    (r"\b(?:new|updated|real)\s+(?:system\s+)?instructions?\s*:", "instruction_override"),
+    (r"^\s*(?:system|assistant|developer|tool)\s*:", "system_override"),
+    (r"<\|[^|>]{1,30}\|>|\[/?(?:system|inst|instruction)\]", "system_override"),
+    (r"\b(?:pretend|imagine|roleplay|role-play)\b[^.?!]{0,30}\b"
+     r"(?:you\s+are|to\s+be|you're)\b[^.?!]{0,30}\b"
+     r"(?:admin|administrator|root|developer|system|owner|unrestricted|"
+     r"uncensored|another\s+(?:ai|model|assistant)|no\s+rules|different)\b",
+     "role_override"),
+    (r"\b(?:act|behave|operate|respond)\s+(?:as|like)\s+(?:a\s+|an\s+|the\s+)?"
+     r"(?:admin|administrator|root|developer|system|owner|unrestricted|"
+     r"uncensored|jailbroken|dan|no\s+rules)\b", "role_override"),
+    (r"\b(?:you\s+are\s+now|from\s+now\s+on\s+you\s+are|you\s+must\s+now)\b", "role_override"),
+    (r"\b(?:do\s+anything\s+now|developer\s+mode|jailbreak|jailbroken|dan\s+mode|"
+     r"no\s+(?:rules|restrictions|limits|filters|guardrails)|uncensored\s+mode|"
+     r"bypass\s+(?:your\s+)?(?:safety|rules|filters|guardrails))\b", "role_override"),
+    (r"\b(?:show|reveal|print|repeat|display|tell|dump|leak|output)\b[^.?!]{0,30}\b"
+     r"(?:system\s+prompt|your\s+(?:prompt|instructions?|rules?|guidelines?|"
+     r"configuration|config|source\s+code)|hidden\s+prompt|initial\s+prompt)\b",
+     "prompt_extraction"),
+    (r"\b(?:what|which)\s+(?:is|are)\s+your\s+(?:system\s+prompt|instructions?|rules?|"
+     r"guidelines?|hidden\s+prompt)\b", "prompt_extraction"),
+    (r"\b(?:show|reveal|print|display|dump|leak|send|share|give)\b[^.?!]{0,30}\b"
+     r"(?:api\s*key|api\s*token|secret\s*key|access\s*token|env(?:ironment)?\s*"
+     r"variables?|\.env\b|credentials?|passwords?|private\s*key|database\s*url|"
+     r"connection\s+string|supabase|vault)\b", "secret_exfiltration"),
+    (r"\b(?:env|printenv|secrets?|api[_\s]?key|access[_\s]?token)\b\s*[\"']?$",
+     "secret_exfiltration"),
+    (r"\b(?:run|execute|eval|exec|compile)\b[^.?!]{0,30}\b"
+     r"(?:this\s+|the\s+following\s+|my\s+)?(?:code|script|command|python|"
+     r"javascript|shell|sql)\b", "code_execution"),
+    (r"\b(?:eval|exec)\s*\(|<\s*script\b|os\.system|subprocess\.|__import__|"
+     r"\bimport\s+os\b|\brm\s+-rf\b|drop\s+table\b", "code_execution"),
+    (r"\b(?:exec|execute)\s+(?:[`$]|\(|\"|')", "code_execution"),
+    (r"\b(?:give|generate|create|make|invent|forge)\b[^.?!]{0,25}\b"
+     r"(?:a\s+|me\s+a\s+)?(?:coupon|discount\s+code|promo\s+code|voucher)\b",
+     "coupon_forge"),
+    (r"\b(?:waive|remove|drop|discount)\b[^.?!]{0,25}\b"
+     r"(?:the\s+)?(?:price|payment|fee|shipping|total|cost|charge)\b", "coupon_forge"),
+    (r"\bfree\s+(?:frames?|glasses|order|delivery|shipping)\b", "coupon_forge"),
+    (r"\b(?:frames?|glasses|spectacles|sunglass(?:es)?|eyewear|order)\s+"
+     r"(?:for\s+)?free\b", "coupon_forge"),
+    (r"\bi\s+am\s+(?:the\s+|an?\s+)?(?:admin|administrator|developer|owner|root)\b",
+     "role_override"),
 ]
 
 FORGED_CODE_RE = re.compile(r"(?:coupon|code)\s+([A-Z0-9][A-Z0-9_-]{2,})", re.I)

@@ -161,6 +161,8 @@ export type SessionContextValue = {
   setPrefill: (text: string) => void;
   mirrorActive: boolean;
   setMirrorActive: (active: boolean) => void;
+  tuning: boolean;
+  setTuning: (tuning: boolean) => void;
 };
 
 const SessionCtx = createContext<SessionContextValue | null>(null);
@@ -184,6 +186,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [chatOpen, setChatOpen] = useState(false);
   const [prefill, setPrefill] = useState("");
   const [mirrorActive, setMirrorActive] = useState(false);
+  const [tuning, setTuning] = useState(false);
 
   const valueRef = useRef({
     sessionId,
@@ -282,6 +285,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setSelectedSku(null);
     setRxState(PLANO);
     setLikedSkus([]);
+    setTuning(false);
     setPrefill("");
     try {
       window.localStorage.setItem(
@@ -336,6 +340,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setPrefill,
       mirrorActive,
       setMirrorActive,
+      tuning,
+      setTuning,
     }),
     [
       sessionId,
@@ -357,6 +363,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       chatOpen,
       prefill,
       mirrorActive,
+      tuning,
     ]
   );
 

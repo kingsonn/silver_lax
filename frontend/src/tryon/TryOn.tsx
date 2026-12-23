@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useSession } from "../session/SessionState";
 import { FilesetResolver, FaceLandmarker } from "@mediapipe/tasks-vision";
 import { loadCatalog, type CatalogItem } from "./catalog";
@@ -7,11 +7,16 @@ import {
   FACE_SHAPE_LABELS,
   describePalette,
   describeSkin,
-  rankFrames,
   type AppearanceProfile,
-  type PreferenceEvent,
   type Recommendation,
 } from "./recommend";
+import {
+  compileSlateFilters,
+  filtersKey,
+  nextSelectedSku,
+  picksKey as dnaPicksKeyOf,
+  rankSlate,
+} from "./slate";
 import {
   Smoother,
   PLANO,
@@ -331,9 +336,12 @@ export default function App() {
     setPrefill,
     dnaPicks,
     setDnaPicks,
+    activeConstraints,
     likedSkus,
     toggleLikedSku,
     setMirrorActive,
+    tuning,
+    setTuning,
   } = useSession();
   const [panel, setPanel] = useState<Panel>("none");
   const [modelState, setModelState] = useState<"loading" | "ready" | "failed">("loading");
@@ -344,9 +352,26 @@ export default function App() {
   const [detectErr, setDetectErr] = useState<string | null>(null);
   const appearance = appearanceProfile;
   const setAppearance = setAppearanceProfile;
-  const [recs, setRecs] = useState<Recommendation[]>([]);
   const selectedId = selectedSku;
-  const [events, setEvents] = useState<PreferenceEvent[]>([]);
+
+  // The slate is a pure function of profile, likes, chat/voice constraints and chat picks.
+  // It never depends on which frame is selected, so selecting or swiping can never reshuffle it.
+  const rawFilters = useMemo(() => compileSlateFilters(activeConstraints), [activeConstraints]);
+  const filterKey = filtersKey(rawFilters);
+  const filters = useMemo(() => rawFilters, [filterKey]);
+  const chatPicksKey = dnaPicksKeyOf(dnaPicks);
+  const slateProfile = rankProfile ?? (cameraOff ? BROWSE_PROFILE : null);
+  const recs = useMemo(() => {
+    if (!slateProfile || !items.length) return [] as Recommendation[];
+    return rankSlate({
+      items,
+      profile: slateProfile,
+      liked: likedSkus,
+      filters,
+      dnaPicks,
+      limit: 10,
+    }).recs;
+  }, [items, slateProfile, likedSkus, filters, dnaPicks]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -374,6 +399,17 @@ export default function App() {
   const lockedProfileRef = useRef<AppearanceProfile | null>(null);
   const lockedAtRef = useRef(0);
   const driftCountRef = useRef(0);
+  const picksGridRef = useRef<HTMLDivElement>(null);
+  const centeredOnceRef = useRef<string | null>(null);
+  const likedRef = useRef<string[]>(likedSkus);
+  const tunePendingRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
+  const scrollIdleTimerRef = useRef<number | null>(null);
+  const userDrivingRef = useRef(false);
+  const programmaticUntilRef = useRef(0);
+  const prevFilterKeyRef = useRef<string | null>(null);
+  const prevPicksKeyRef = useRef<string>(chatPicksKey);
+  likedRef.current = likedSkus;
 
   frozenRef.current = frozen !== null;
   rxRef.current = rx;
@@ -386,6 +422,7 @@ export default function App() {
   const light = LIGHTS[0];
   const activeId = selectedId ?? recs[0]?.id ?? item?.id ?? null;
   const activeRec = recs.find((r) => r.id === activeId) ?? recs[0] ?? null;
+  const slateOrder = recs.map((r) => r.id).join("|");
 
   const orderThisFrame = (skuOverride?: string) => {
     const sku = skuOverride ?? selectedSku ?? items[index]?.id;
@@ -396,13 +433,22 @@ export default function App() {
     setPrefill("Check price and availability for the frame I'm wearing");
   };
   const liked = activeId ? likedSkus.includes(activeId) : false;
-  const tuneFromLikes = () => {
-    const nextEvents = likedSkus
-      .filter((sku) => items.some((it) => it.id === sku))
-      .map((sku) => ({ itemId: sku, weight: 1 }));
-    if (!nextEvents.length) return;
+  const tuneFromLikes = (skus: string[]) => {
     setDnaPicks([]);
-    setEvents(nextEvents);
+    if (!skus.length) {
+      tunePendingRef.current = false;
+      setTuning(false);
+      return;
+    }
+    tunePendingRef.current = true;
+    setTuning(true);
+  };
+  const toggleLike = (sku: string) => {
+    const prev = likedRef.current;
+    const next = prev.includes(sku) ? prev.filter((s) => s !== sku) : [...prev, sku];
+    likedRef.current = next;
+    toggleLikedSku(sku);
+    tuneFromLikes(next);
   };
 
   useEffect(() => {
@@ -593,16 +639,109 @@ export default function App() {
     driftCountRef.current = 0;
     setAppearance(null);
     setRankProfile(null);
-    setRecs([]);
     setDnaPicks([]);
     setSelectedSku(null);
-    setEvents([]);
+    prevPicksKeyRef.current = "";
+    prevFilterKeyRef.current = null;
+    centeredOnceRef.current = null;
   }, [setDnaPicks, setSelectedSku]);
 
+  const isMobilePicker = () =>
+    typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches;
+
+  const activeIdRef = useRef<string | null>(null);
+  activeIdRef.current = activeId;
+
+  const centerPick = useCallback((id: string, smooth: boolean) => {
+    const grid = picksGridRef.current;
+    if (!grid || !isMobilePicker()) return;
+    const cards = Array.from(grid.querySelectorAll<HTMLElement>("[data-rec-id]"));
+    const card = cards.find((el) => el.dataset.recId === id);
+    if (!card) return;
+    const gr = grid.getBoundingClientRect();
+    const cr = card.getBoundingClientRect();
+    const left = grid.scrollLeft + (cr.left + cr.width / 2) - (gr.left + gr.width / 2);
+    if (Math.abs(left - grid.scrollLeft) < 1.5) return;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const behavior: ScrollBehavior = smooth && !reduce ? "smooth" : "auto";
+    // Scroll events fired by our own centring must not be read back as the user swiping.
+    programmaticUntilRef.current = performance.now() + (behavior === "smooth" ? 520 : 140);
+    grid.scrollTo({ left, behavior });
+  }, []);
+
   const selectFrame = useCallback((nextItem: CatalogItem, nextIndex: number) => {
+    selectedIdRef.current = nextItem.id;
     setSelectedSku(nextItem.id);
     setIndex(nextIndex);
   }, [setSelectedSku]);
+
+  // Mobile: whatever card sits under the fixed centre is the worn frame, live while sliding.
+  const pickNearestCentre = useCallback(() => {
+    const grid = picksGridRef.current;
+    if (!grid || !isMobilePicker()) return;
+    if (performance.now() < programmaticUntilRef.current) return;
+    const gr = grid.getBoundingClientRect();
+    const mid = gr.left + gr.width / 2;
+    let bestId: string | null = null;
+    let bestDist = Infinity;
+    grid.querySelectorAll<HTMLElement>("[data-rec-id]").forEach((el) => {
+      const r = el.getBoundingClientRect();
+      const d = Math.abs(r.left + r.width / 2 - mid);
+      if (d < bestDist) {
+        bestDist = d;
+        bestId = el.dataset.recId ?? null;
+      }
+    });
+    if (!bestId || bestId === activeIdRef.current) return;
+    const rec = recsRef.current.find((r) => r.id === bestId);
+    if (rec) selectFrame(rec.item, rec.itemIndex);
+  }, [selectFrame]);
+
+  const onPicksScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      pickNearestCentre();
+    });
+  }, [pickNearestCentre]);
+
+  const onPickInteract = useCallback(() => {
+    // A touch, drag or wheel hands the rail back to the user at once.
+    programmaticUntilRef.current = 0;
+    userDrivingRef.current = true;
+    if (scrollIdleTimerRef.current !== null) window.clearTimeout(scrollIdleTimerRef.current);
+    scrollIdleTimerRef.current = window.setTimeout(() => {
+      userDrivingRef.current = false;
+      scrollIdleTimerRef.current = null;
+    }, 180);
+  }, []);
+
+  const onPickTap = useCallback(
+    (rec: Recommendation) => {
+      userDrivingRef.current = false;
+      programmaticUntilRef.current = 0;
+      selectFrame(rec.item, rec.itemIndex);
+      centerPick(rec.id, true);
+    },
+    [centerPick, selectFrame]
+  );
+
+  useEffect(
+    () => () => {
+      if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
+      if (scrollIdleTimerRef.current !== null) window.clearTimeout(scrollIdleTimerRef.current);
+    },
+    []
+  );
+
+  // Keep the chosen frame centred unless the user is driving the rail (swiping live).
+  // Re-centres when the slate reorders under a kept selection (e.g. after like-tuning).
+  useEffect(() => {
+    if (!activeId) return;
+    if (userDrivingRef.current) return;
+    centerPick(activeId, centeredOnceRef.current !== null && centeredOnceRef.current !== activeId);
+    centeredOnceRef.current = activeId;
+  }, [activeId, slateOrder, centerPick]);
 
   // Lock the profile used for ranking once per face so live jitter cannot shuffle the picks.
   useEffect(() => {
@@ -629,47 +768,28 @@ export default function App() {
     }
   }, [appearance]);
 
+  // Reconcile selection and the tuning indicator when the slate changes for a real
+  // reason. The slate excludes selection from its inputs, so this can never loop.
   useEffect(() => {
-    if (dnaPicks.length && items.length) {
-      const dnaRecs: Recommendation[] = [];
-      for (const pick of dnaPicks) {
-        const idx = items.findIndex((it) => it.id === pick.sku_id);
-        if (idx < 0) continue;
-        const pct = pick.match_pct ?? 50;
-        dnaRecs.push({
-          item: items[idx],
-          itemIndex: idx,
-          id: pick.sku_id,
-          score: pct / 100,
-          matchPct: pct,
-          breakdown: { fitShape: 0, fitSize: 0, harmony: 0, style: 0, preference: 0, quality: 0 },
-          reasons: [pick.explanation ?? "FrameDNA match"],
-          pinned: false,
-        });
-      }
-      if (dnaRecs.length) {
-        setRecs(dnaRecs.slice(0, 10));
-        return;
-      }
+    if (tunePendingRef.current) {
+      tunePendingRef.current = false;
+      setTuning(false);
     }
-    if (items.length === 0) {
-      setRecs([]);
-      return;
+    if (!recs.length) return;
+    const prevFilter = prevFilterKeyRef.current;
+    const prevPicks = prevPicksKeyRef.current;
+    prevFilterKeyRef.current = filterKey;
+    prevPicksKeyRef.current = chatPicksKey;
+    const filterChanged = prevFilter !== null && prevFilter !== filterKey;
+    const picksExplicit = chatPicksKey !== "" && chatPicksKey !== prevPicks;
+    const cause = filterChanged || picksExplicit ? "explicit" : "profile";
+    const cur = selectedIdRef.current;
+    const next = nextSelectedSku(cur, recs, cause);
+    if (next && next !== cur) {
+      selectedIdRef.current = next;
+      setSelectedSku(next);
     }
-    const profile = rankProfile ?? (cameraOff ? BROWSE_PROFILE : null);
-    if (!profile) {
-      setRecs([]);
-      return;
-    }
-    setRecs(rankFrames(items, profile, { events, limit: 10, pinnedId: selectedId }));
-  }, [rankProfile, items, events, selectedId, dnaPicks, cameraOff]);
-
-  useEffect(() => {
-    if (!dnaPicks.length || !items.length) return;
-    const top = dnaPicks[0]?.sku_id;
-    if (!top) return;
-    if (selectedIdRef.current !== top) setSelectedSku(top);
-  }, [dnaPicks, items, setSelectedSku]);
+  }, [recs, filterKey, chatPicksKey, setTuning, setSelectedSku]);
 
   useEffect(() => {
     const id = selectedId ?? recs[0]?.id;
@@ -1101,14 +1221,21 @@ export default function App() {
         <section className={`picks${chatOpen ? " is-hidden" : ""}`} aria-label="Personal frame picks">
           <div className="picks-head">
             <h2 className="picks-title">
-              {dnaPicks.length ? "10 FrameDNA matches" : "Recommended for you"}
+              {filters.active
+                ? "Matching your request"
+                : dnaPicks.length
+                  ? "10 FrameDNA matches"
+                  : "Recommended for you"}
             </h2>
-            {likedSkus.length > 0 && (
-              <button type="button" className="tune-btn" onClick={tuneFromLikes}>
-                Tune picks <span>{likedSkus.length}</span>
-              </button>
+            {tuning && (
+              <span className="tuning-pill picks-tuning" role="status" aria-live="polite">
+                <i className="tuning-spin" aria-hidden="true" />
+                Tuning picks
+              </span>
             )}
           </div>
+
+          <div id="lm-picks-toolbar" className="picks-toolbar" />
 
           {(appearance || dnaPicks.length > 0 || cameraOff) && recs.length > 0 ? (
             <>
@@ -1116,7 +1243,6 @@ export default function App() {
                 <div className="pick-current">
                   <div className="pick-current-copy">
                     <span className="pick-current-name" title={item.name}>
-                      <i className="lm-live-dot" aria-hidden="true" />
                       Wearing: {item.name}
                     </span>
                     <span className="pick-current-meta">
@@ -1131,7 +1257,7 @@ export default function App() {
                       aria-pressed={liked}
                       aria-label={liked ? "Remove this frame from your tuning list" : "Like this frame for tuning"}
                       title={liked ? "Liked — in tuning list" : "Like this frame to tune picks"}
-                      onClick={() => activeId && toggleLikedSku(activeId)}
+                      onClick={() => activeId && toggleLike(activeId)}
                     >
                       <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
                         <path
@@ -1168,17 +1294,29 @@ export default function App() {
               </div>
             )}
 
-            <div className="picks-grid" role="group" aria-label="10 recommended frames">
+            <div className="picks-window">
+              <span className="picks-centre" aria-hidden="true" />
+              <div
+                ref={picksGridRef}
+                className="picks-grid"
+                role="group"
+                aria-label="10 recommended frames"
+                onScroll={onPicksScroll}
+                onTouchStart={onPickInteract}
+                onPointerDown={onPickInteract}
+                onWheel={onPickInteract}
+              >
               {recs.map((rec, i) => {
                 const isOn = rec.id === activeId;
                 return (
                   <button
                     key={rec.id}
                     type="button"
+                    data-rec-id={rec.id}
                     className={`pick-card${isOn ? " on" : ""}`}
                     aria-pressed={isOn}
                     aria-label={`${rec.item.name}, ${money(rec.item.price)}, ${rec.matchPct}% match${isOn ? ", wearing" : ""}`}
-                    onClick={() => selectFrame(rec.item, rec.itemIndex)}
+                    onClick={() => onPickTap(rec)}
                   >
                     {(rec.pinned || i === 0) && (
                       <span className="pick-badge">{rec.pinned ? "Your pick" : "Top pick"}</span>
@@ -1200,6 +1338,7 @@ export default function App() {
                   </button>
                 );
               })}
+              </div>
             </div>
 
             {activeRec?.reasons[0] && (

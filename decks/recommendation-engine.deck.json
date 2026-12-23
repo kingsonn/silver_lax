@@ -1,0 +1,173 @@
+{
+  "version": 1,
+  "title": "One stable slate: Mirror recommendation engine",
+  "theme": {
+    "background": "#0b0b10",
+    "surface": "#16161d",
+    "text": "#f5f5f7",
+    "muted": "#a1a1aa",
+    "accent": "#8b5cf6",
+    "accent2": "#f59e0b",
+    "font": "Inter",
+    "heading": "Inter",
+    "style": "glow"
+  },
+  "slides": [
+    {
+      "layout": "cover",
+      "kicker": "Mirror recommendations · engineering review",
+      "title": "One stable slate for every shopper",
+      "subtitle": "Hybrid ranking from face fit, likes, chat and voice — ranked once, steered only when the user asks",
+      "notes": "This deck covers how the Mirror picks are now ranked: what the old system got wrong, the four signals we fuse, the deterministic pipeline, the judged relevance results, and the new mobile picker behaviour."
+    },
+    {
+      "layout": "statement",
+      "kicker": "The problem",
+      "title": "The list should not move unless the user asks",
+      "highlight": "unless the user asks",
+      "body": "Selection used to feed back into ranking, so the order and the selected frame kept changing on every update.",
+      "notes": "Two glitches drove this work: the recommendation order kept changing and the selected frame kept changing. Both came from ranking depending on selection and on re-renders. The rule now is that the slate depends only on fit, constraints and picks, and changes only on an explicit request or a like."
+    },
+    {
+      "layout": "columns",
+      "title": "Four signals fuse into one ranking",
+      "columns": [
+        {
+          "title": "Face fit",
+          "body": "Shape, width and undertone from camera landmarks score every frame before anything else is mixed in."
+        },
+        {
+          "title": "Likes and FrameDNA",
+          "body": "An exponential moving centroid over liked frames in shape, CIELAB colour, rim, material and boldness space."
+        },
+        {
+          "title": "Chat and voice",
+          "body": "Shape, colour, rim, material and budget compile to strict filters, with a closest-match fallback."
+        },
+        {
+          "title": "Assistant picks",
+          "body": "Frames named in conversation lead the slate while filters still decide what can appear."
+        }
+      ],
+      "notes": "Each signal is a separate ranked channel. Fit is the base. Likes and conversational picks feed an affinity centroid and an order list. Chat and voice constraints define the candidate pool. Fusion happens in the next slide."
+    },
+    {
+      "layout": "diagram",
+      "title": "Each request passes through one deterministic pipeline",
+      "diagram": {
+        "kind": "flow",
+        "nodes": [
+          { "id": "filters", "label": "Constraints", "body": "shape · colour · rim", "icon": "search" },
+          { "id": "rrf", "label": "RRF k = 60", "body": "top 120 per channel", "icon": "git-branch" },
+          { "id": "picks", "label": "Picks + MMR", "body": "named first, λ = 0.8", "icon": "target" },
+          { "id": "slate", "label": "Slate", "body": "stock boost, id tie-break", "icon": "check" }
+        ],
+        "edges": [
+          { "from": "filters", "to": "rrf" },
+          { "from": "rrf", "to": "picks" },
+          { "from": "picks", "to": "slate" }
+        ],
+        "highlight": "rrf"
+      },
+      "notes": "Reciprocal rank fusion with k = 60 combines the base fit, affinity and DNA channels, truncated to each channel's top 120 [1]. The same RRF default is documented by Elasticsearch [3]. Conversational picks take the lead slots, then maximal marginal relevance with lambda 0.8 fills the remaining slots to avoid near-duplicate picks [2]. In-stock frames are boosted last and ties break on frame id, so the same inputs always produce the same order.",
+      "sources": [
+        { "title": "Cormack, Clarke, Buettcher — Reciprocal Rank Fusion (SIGIR 2009)", "url": "https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf" },
+        { "title": "Carbonell & Goldstein — The Use of MMR, Diversity-Based Reranking (SIGIR 1998)", "url": "https://aclanthology.org/X98-1025.pdf" },
+        { "title": "Elasticsearch reference — Reciprocal rank fusion", "url": "https://www.elastic.co/docs/reference/elasticsearch/rest-apis/reciprocal-rank-fusion" }
+      ]
+    },
+    {
+      "layout": "metric",
+      "title": "Judged relevance rose from 0.080 to 0.993",
+      "kicker": "Measured on a judged query set",
+      "stats": [
+        { "value": "0.080", "label": "mean nDCG@10 before" },
+        { "value": "0.993", "label": "mean nDCG@10 after" },
+        { "value": "1.000", "label": "mean recall@10 after" }
+      ],
+      "body": "Seven judged queries over the fixture catalog: blue round, transparent cat-eye, black square, gold aviator, round metal, rimless geometric, and blue under 1500. The old ranker ignored the request; the new slate matches it.",
+      "ownData": true,
+      "notes": "These numbers come from the unit test's fixture catalog, not from production traffic. The judged queries each name a shape and a colour or budget, and the metrics are nDCG@10 and recall@10 over the top ten. Before means the previous rankFrames function, after means the new rankSlate pipeline."
+    },
+    {
+      "layout": "compare",
+      "title": "Before: selection re-ran the list",
+      "items": [
+        {
+          "title": "Before",
+          "points": [
+            "Ranking depended on selected frame",
+            "Updates moved order and selection",
+            "Likes needed a button and timer"
+          ]
+        },
+        {
+          "title": "After",
+          "points": [
+            "Slate uses fit, filters and picks",
+            "Tapping a card keeps all positions",
+            "Each like re-tunes automatically"
+          ]
+        }
+      ],
+      "notes": "The old pipeline recomputed ranking whenever selection or events changed, so the list and selection chased each other. Now rankSlate is a pure function of catalog, profile, constraints and picks; selection is a separate pointer that is kept when still in the slate."
+    },
+    {
+      "layout": "statement",
+      "kicker": "The rule",
+      "title": "Selection is a pointer, not a ranking input",
+      "highlight": "not a ranking input",
+      "body": "Tapping a card changes what is worn; the slate stays exactly where it is.",
+      "notes": "This is the structural change that fixes both glitches: the slate never reads the selected frame, and nextSelectedSku keeps the previous selection whenever it is still in the slate."
+    },
+    {
+      "layout": "features",
+      "title": "Chat and voice only move picks on purpose",
+      "items": [
+        {
+          "icon": "search",
+          "title": "Explicit requests filter strictly",
+          "body": "A shape, colour, rim or budget in chat or voice narrows the pool; if nothing matches, the closest frames are shown and the reason says so."
+        },
+        {
+          "icon": "message",
+          "title": "Recommendation cards adopt picks",
+          "body": "When the assistant returns a recommendation card, its picks lead the Mirror slate; repeated identical picks are ignored."
+        },
+        {
+          "icon": "shield-check",
+          "title": "Other turns stay inert",
+          "body": "Delivery dates, PINs and order steps do not touch the slate or the selected frame."
+        }
+      ],
+      "notes": "The sync policy lives in frontend/src/chat/pickSync.ts. Only recommendation-type cards adopt new picks, and only a changed visual constraint counts as an explicit change. This is what stops the chat and the Mirror from drifting into different conversations."
+    },
+    {
+      "layout": "steps",
+      "title": "A fixed centre lane keeps selection live",
+      "items": [
+        {
+          "tag": "Slide",
+          "title": "Centre lane stays still",
+          "body": "Cards move under a fixed highlighted lane; neighbouring cards are smaller and faded."
+        },
+        {
+          "tag": "Live",
+          "title": "Nearest card is selected",
+          "body": "Each scroll frame selects the card closest to centre while the finger moves — no waiting to settle."
+        },
+        {
+          "tag": "Idle",
+          "title": "Short debounce, then centre",
+          "body": "After 180 ms of no input the nearest card is centred; a tap centres smoothly and updates the worn frame."
+        }
+      ],
+      "notes": "On phones the picker runs in the TryOn component: a fixed picks-centre lane behind the grid, a scroll handler using requestAnimationFrame that picks the card nearest the grid centre, and a programmatic-scroll guard so the centring animation does not re-trigger selection. The tuning spinner clears when the new slate commits."
+    },
+    {
+      "layout": "closing",
+      "title": "One stable slate, steered by the user",
+      "subtitle": "Rank once from fit, likes and constraints; change only on a real request, a like or a tap."
+    }
+  ]
+}

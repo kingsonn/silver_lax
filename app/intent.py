@@ -29,7 +29,7 @@ GENDER = {
 SHAPE_PATTERNS = [
     ("cat[- ]?eye|cateye", "Cat Eye"),
     ("rectangl?e|rectangular|\brect\b", "Rectangle"),
-    ("round|gol", "Round"),
+    ("round|gol|circul?ar|circle", "Round"),
     ("square|chaukor", "Square"),
     ("aviator", "Aviator"),
     ("clubmaster", "Clubmaster"),
@@ -89,7 +89,11 @@ CONFIRM_RE = re.compile(
     r"i'?ll\s+(take|go)|order\s+it|do\s+it)\b", re.I)
 EDIT_RE = re.compile(
     r"\b(actually|instead|keep\s+(everything|the\s+rest|others?)\s+(else\s+)?(the\s+)?same|"
-    r"make\s+it|change\s+(it|the\s+color|color)\s+to|update|switch\s+to|set\s+(?:the\s+)?\w+\s+to)\b",
+    r"make\s+it|change\s+(it|the\s+color|color)\s+to|update|switch\s+to|set\s+(?:the\s+)?\w+\s+to|"
+    r"(?:no\s*,?\s*)?(?:change|update|edit|modify|switch|set|correct|fix)\s+"
+    r"(?:the\s+|my\s+)?(?:delivery|deadline|pin(?:code)?|prescription|rx|power|"
+    r"lens(?:es)?|budget|address|order|payment|frame|shape|colou?r|material|size)\b|"
+    r"^no\s*,?\s*(?:change|make|set|switch|update|delivery|actually)\b)",
     re.I)
 
 FACE_PATTERNS = [
@@ -133,9 +137,31 @@ BUDGET_ANY_RE = re.compile(
     r"\bno\s+limit\b|\bno\s+price\s+limit\b|\bbudget\s+(?:is\s+)?(?:no\s+limit|not\s+an?\s+issue|"
     r"flexible|open)\b|\bkoi\s+bhi\s+budget\b", re.I)
 DELIVERY_FLEX_RE = re.compile(
-    r"\b(any\s*time|anytime|no\s+rush|not\s+urgent|flexible\s+(?:on\s+)?delivery|"
-    r"delivery\s+(?:is\s+)?flexible|whenever|no\s+particular\s+deadline|"
-    r"standard\s+delivery|koi\s+bhi\s+din|doesn'?t\s+matter\s+when)\b", re.I)
+    r"\b(any\s*time|anytime|any\s+day|no\s+rush|not\s+urgent|flexible\s+(?:on\s+)?delivery|"
+    r"delivery\s+(?:is\s+)?(?:flexible|anytime|any\s+time)|whenever|"
+    r"no\s+particular\s+deadline|no\s+deadline|"
+    r"standard\s+delivery|koi\s+bhi\s+din|doesn'?t\s+matter\s+when|"
+    r"deliver\s+(?:it\s+)?whenever)\b", re.I)
+_DEADLINE_NUM_WORDS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "couple": 2,
+    "few": 3, "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5,
+}
+_FILTER_DIM_PATTERNS = (
+    (r"\bcolou?rs?\b", "frame_color"),
+    (r"\bshapes?\b", "frame_shape"),
+    (r"\b(?:frame\s+|rim\s+)?types?\b|\brims?\b", "frame_type"),
+    (r"\bmaterials?\b", "frame_material"),
+    (r"\bsizes?\b", "frame_size"),
+    (r"\b(?:style|theme|vibe|occasion)\b", "ontology"),
+)
+_REMOVAL_CUE_RE = re.compile(
+    r"\b(remove|drop|delete|clear|forget|ignore|take\s+off|stop|no\s+more|"
+    r"don'?t\s+want|do\s+not\s+want|no)\b", re.I)
+_NEG_PREFIX_RE = re.compile(
+    r"(?:^|\b)(?:not|no|without|except|anything\s+but|other\s+than|"
+    r"rather\s+than|instead\s+of|avoid|skip|remove|drop|delete|clear|forget|"
+    r"non[-\s]?)\s*(?:a\s+|an\s+|the\s+|any\s+|more\s+)*$", re.I)
 GREETING_RE = re.compile(
     r"^\s*(hi|hello|hey|namaste|hola|good\s+(?:morning|evening|afternoon))[\s!.]*\s*$",
     re.I)
@@ -269,18 +295,43 @@ def _parse_rx(q):
     return rx, notes
 
 
+def _deadline_value(tok):
+    tok = (tok or "").strip().lower()
+    if tok.isdigit():
+        return int(tok)
+    return _DEADLINE_NUM_WORDS.get(tok)
+
+
 def _deadline(q, today):
     days = None
-    if re.search(r"\btomorrow\b|\bkal\b", q, re.I):
+    num = r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|couple|few|ek|do|teen|char|paanch|a|an)"
+    if re.search(r"\bday\s+after\s+tomorrow\b|\bparson\b", q, re.I):
+        days = 2
+    elif re.search(r"\btomorrow\b|\bkal\b", q, re.I):
         days = 1
     elif re.search(r"\btoday\b|\baaj\b", q, re.I):
         days = 0
     else:
-        ind = re.search(r"\bin\s+(\d{1,2})\s+days?\b", q, re.I)
+        ind = re.search(
+            rf"(?:\b(?:in|within|under|less\s+than|max(?:imum)?|latest|no\s+later\s+than|"
+            rf"delivery\s+(?:in|to|by)|deliver(?:ed)?\s+(?:in|by)|to)\s+(?:next\s+)?"
+            rf"{num}\s*(?:days?|din|dino?)\b)", q, re.I)
+        if not ind:
+            ind = re.search(rf"\b{num}\s*(?:days?|din|dino?)\s*(?:delivery|deliver(?:ed)?)\b",
+                            q, re.I)
+        if not ind:
+            ind = re.search(rf"(?:\b(?:in|within)\s+(?:next\s+)?{num}\s*(?:weeks?|hafte|hafte))\b",
+                            q, re.I)
+            if ind:
+                weeks = _deadline_value(ind.group(1))
+                if weeks is not None:
+                    days = min(weeks * 7, 60)
         m = re.search(r"\bby\s+([A-Za-z]+)\b", q, re.I)
         word = m.group(1).lower() if m else None
-        if ind and not word:
-            days = min(int(ind.group(1)), 60)
+        if ind and not word and days is None:
+            val = _deadline_value(ind.group(1))
+            if val is not None:
+                days = min(val, 60)
         if not word and days is None:
             aliases = [
                 (r"monday|mnday|mon|somvar", "monday"),
@@ -323,17 +374,59 @@ def _deadline(q, today):
     return deadline.isoformat(), days, deadline.strftime("%a, %d %b")
 
 
+def _negated_at(q, start):
+    prefix = q[max(0, start - 32):start]
+    return bool(_NEG_PREFIX_RE.search(prefix))
+
+
+_BRAND_NAME_RE = re.compile(
+    r"\b(?:ray[\s-]?ban|oakley|fastrack|lenskart|vincent\s+chase|"
+    r"john\s+jacobs|gucci|prada|armani|versace|dior|chanel|police|"
+    r"tommy\s+hilfiger|calvin\s+klein|maui\s+jim|carrera|persol)\b", re.I)
+
+
+def _fuzzy_slot_terms(q, field, threshold=0.84):
+    """Stem/similarity match against the real catalogue vocabulary."""
+    try:
+        import app.style_graph as sg
+        vocab = sg.load_vocab()
+        text = _BRAND_NAME_RE.sub(" ", q or "")
+        terms = sg.fuzzy_extract_terms(text, vocab[field], threshold=threshold)
+        return terms
+    except Exception:
+        return []
+
+
 def _extract_shapes(q):
-    shapes = []
+    shapes, negated = [], []
     consumed = []
+    face_shape_phrases = [
+        (m.start(), m.end())
+        for m in re.finditer(
+            r"\b(?:oval|round|square|heart|diamond|oblong|triangular?"
+            r"|rectangle|rectangular)(?:[-\s]shaped)?\s+face\b", q, re.I)]
     for pat, canon in SHAPE_PATTERNS:
         for m in re.finditer(rf"(?:\b|^)(?:{pat})(?:\b|$)", q, re.I):
             if any(a <= m.start() < b for a, b in consumed):
                 continue
-            if canon not in shapes:
-                shapes.append(canon)
+            if any(a <= m.start() < b for a, b in face_shape_phrases):
+                continue
+            target = negated if _negated_at(q, m.start()) else shapes
+            if canon not in target:
+                target.append(canon)
             consumed.append((m.start(), m.end()))
-    return shapes
+    for hit in _fuzzy_slot_terms(q, "shapes"):
+        display = hit.replace("-", " ").title()
+        if display in shapes or display in negated:
+            continue
+        stem = hit.split("-")[0][:4]
+        pos = q.find(stem)
+        if pos >= 0 and any(a <= pos <= b for a, b in face_shape_phrases):
+            continue
+        target = negated if pos >= 0 and _negated_at(q, pos) else shapes
+        if display not in target:
+            target.append(display)
+    return shapes, negated
 
 
 def _extract_colors(q):
@@ -341,16 +434,44 @@ def _extract_colors(q):
     q = re.sub(
         r"blue[\s-]*(?:light|cut|block|filter|control|anti[\s-]?glare|reflect)[a-z]*",
         " ", q, flags=re.I)
-    colors = []
+    q = re.sub(r"\bpin(?:\s*code)?\b\s*(?:to|:|is)?\s*\d{0,6}\b", " ", q,
+               flags=re.I)
+    # "Gold" membership talk is never a frame colour.
+    q = re.sub(
+        r"\b(?:is\s+)?gold(?:\s+membership)?\s+worth(?:\s+it)?\b"
+        r"|\bworth\s+it\b[^.!?]{0,40}\bgold(?:\s+membership)?\b"
+        r"|\b(?:add|with|without|get|take|skip|no)\s+gold(?:\s+membership)?\b"
+        r"|\bgold\s+membership\b",
+        " ", q, flags=re.I)
+    colors, negated = [], []
     consumed = []
     for pat, canon in COLOR_PATTERNS:
         for m in re.finditer(rf"(?:\b|^)(?:{pat})(?:\b|$)", q, re.I):
             if any(a <= m.start() < b for a, b in consumed):
                 continue
-            if canon not in colors:
-                colors.append(canon)
+            target = negated if _negated_at(q, m.start()) else colors
+            if canon not in target:
+                target.append(canon)
             consumed.append((m.start(), m.end()))
-    return colors
+    for hit in _fuzzy_slot_terms(q, "colors"):
+        display = hit.title()
+        if display in colors or display in negated:
+            continue
+        pos = q.lower().find(hit.lower()[:4])
+        target = negated if pos >= 0 and _negated_at(q, pos) else colors
+        if display not in target:
+            target.append(display)
+    return colors, negated
+
+
+def _extract_filter_removals(q):
+    keys = []
+    if not _REMOVAL_CUE_RE.search(q):
+        return keys
+    for pat, key in _FILTER_DIM_PATTERNS:
+        if re.search(pat, q, re.I) and key not in keys:
+            keys.append(key)
+    return keys
 
 
 _DNA_NUDGE_PATTERNS = (
@@ -496,29 +617,51 @@ def parse(query: str, brands=None, today=None) -> dict:
     elif len(genders) > 1:
         slots["gender_conflict"] = sorted(genders)
 
-    shapes = _extract_shapes(q)
+    shapes, neg_shapes = _extract_shapes(q)
     if shapes:
         slots["shapes"] = shapes
         slots["frame_shape"] = shapes[0].lower() if len(shapes) == 1 else None
 
-    colors = _extract_colors(q)
+    colors, neg_colors = _extract_colors(q)
     if colors:
         slots["colors"] = colors
         slots["frame_color"] = colors[0].lower() if len(colors) == 1 else None
+    negated_values = {}
+    if neg_shapes:
+        negated_values["frame_shape"] = [s.lower() for s in neg_shapes]
+    if neg_colors:
+        negated_values["frame_color"] = [c.lower() for c in neg_colors]
+    if negated_values:
+        slots["negated_values"] = negated_values
+    removals = _extract_filter_removals(q)
+    if removals:
+        slots["filter_removals"] = removals
 
     for pat, canon in MATERIAL_PATTERNS:
         if re.search(rf"(?:\b|^)(?:{pat})(?:\b|$)", q, re.I):
             slots["material"] = canon
+            break
+    if not slots.get("material"):
+        for hit in _fuzzy_slot_terms(q, "materials"):
+            slots["material"] = hit
             break
     if LIGHTWEIGHT_RE.search(q):
         slots["lightweight"] = True
 
     if re.search(r"\brimless\b", q):
         slots["frame_type"] = "Rimless"
-    elif re.search(r"\bhalf[\s-]+rim\b", q):
+    elif re.search(r"\bhalf[\s-]+rim\w*\b", q):
         slots["frame_type"] = "Half Rim"
-    elif re.search(r"\bfull[\s-]+rim\b", q):
+    elif re.search(r"\bfull[\s-]+rim\w*\b", q):
         slots["frame_type"] = "Full Rim"
+    elif not slots.get("frame_type"):
+        try:
+            import app.style_graph as sg
+            for hit in sg.fuzzy_extract_terms(q, sg.load_vocab()["rim_types"], threshold=0.86):
+                slots["frame_type"] = hit
+                break
+        except Exception:
+            pass
 
     if re.search(r"blue[\s-]?cut|blue\s*light|blu\s*cut|\bblue\s+lens", q):
         slots["blue_cut"] = True
@@ -662,7 +805,7 @@ _DOMAIN_KEYS = (
     "offers_question", "gold_question", "gold_choice", "basket_choice",
     "payment_status", "selected_sku", "selection_ordinal", "wearers",
     "use_case", "qty", "affirmative", "add_wearer", "defer_wearer",
-    "use_context_sku", "dna_delta")
+    "use_context_sku", "dna_delta", "filter_removals", "negated_values")
 
 
 _CONSTRAINT_KEYS = (
@@ -700,6 +843,11 @@ def needs_llm(slots: dict) -> bool:
         return True
     if slots.get("hinglish"):
         return not actionable
+    if re.search(
+            r"\b(?:i want|i need|i'm looking for|i am looking for|looking for|"
+            r"frames? that|glasses that|"
+            r"between\s+\w+\s+and\s+\w+|transparent)\b", q):
+        return True
     if actionable:
         return False
     return bool(slots.get("query"))

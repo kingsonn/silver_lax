@@ -757,7 +757,7 @@ function buildReasons(
   return candidates.slice(0, 3).map((c) => c.text);
 }
 
-function diversityVector(f: FrameFeatures): number[] {
+export function diversityVector(f: FrameFeatures): number[] {
   const shapes = ["rectangle", "square", "cat-eye", "round", "geometric", "aviator", "clubmaster", "oval"];
   const colors: ColorGroup[] = ["dark", "earth", "metal-warm", "metal-cool", "blue", "green", "red", "purple", "pink", "clear", "grey", "other"];
   const rims = ["Rimless", "Half Rim", "Full Rim"];
@@ -777,7 +777,7 @@ function diversityVector(f: FrameFeatures): number[] {
   return v;
 }
 
-function cosine(a: number[], b: number[]): number {
+export function cosine(a: number[], b: number[]): number {
   let dot = 0;
   let na = 0;
   let nb = 0;
@@ -789,24 +789,31 @@ function cosine(a: number[], b: number[]): number {
   return dot / (Math.sqrt(na * nb) || 1);
 }
 
+export type ScoredCandidate = {
+  item: CatalogItem;
+  itemIndex: number;
+  id: string;
+  score: number;
+  breakdown: ScoreBreakdown;
+  features: FrameFeatures;
+  vec: number[];
+};
+
 /**
- * Rank the catalogue for one appearance profile.
+ * Score every catalogue item for one appearance profile, best first.
  *
  * Score = geometric/size fit + CIELAB colour harmony + palette-derived style prior
- * + decayed preference affinity + availability. Top-1 is the best match; the other
- * nine are selected with Maximal Marginal Relevance so near-duplicates do not crowd
- * out equally relevant but visually distinct options.
+ * + decayed preference affinity (when events are given) + availability.
  */
-export function rankFrames(
+export function scoreCandidates(
   items: CatalogItem[],
   profile: AppearanceProfile,
-  opts: RankOptions = {}
-): Recommendation[] {
-  const limit = Math.max(1, opts.limit ?? 10);
+  events: PreferenceEvent[] = []
+): ScoredCandidate[] {
   const features = items.map((item) => frameFeatures(item, profile.skin));
   const featuresById = new Map<string, FrameFeatures>();
   items.forEach((item, i) => featuresById.set(item.id, features[i]));
-  const prefModel = buildPreferenceModel(opts.events ?? [], featuresById);
+  const prefModel = buildPreferenceModel(events, featuresById);
   const hasPref = prefModel !== null;
   const W = {
     fitShape: 0.25,
@@ -848,8 +855,27 @@ export function rankFrames(
     };
   });
 
-  if (scored.length === 0) return [];
   scored.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  return scored;
+}
+
+/**
+ * Rank the catalogue for one appearance profile.
+ *
+ * Top-1 is the best fit; the other nine are selected with Maximal Marginal Relevance
+ * so near-duplicates do not crowd out equally relevant but visually distinct options.
+ */
+export function rankFrames(
+  items: CatalogItem[],
+  profile: AppearanceProfile,
+  opts: RankOptions = {}
+): Recommendation[] {
+  const limit = Math.max(1, opts.limit ?? 10);
+  const scored = scoreCandidates(items, profile, opts.events ?? []);
+  if (scored.length === 0) return [];
+  const featuresById = new Map<string, FrameFeatures>();
+  scored.forEach((s) => featuresById.set(s.id, s.features));
+  const prefModel = buildPreferenceModel(opts.events ?? [], featuresById);
   const minScore = scored[scored.length - 1].score;
   const maxScore = scored[0].score;
   const span = Math.max(1e-6, maxScore - minScore);

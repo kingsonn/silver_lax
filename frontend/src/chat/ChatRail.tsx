@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { createPortal } from "react-dom";
 import { useSession } from "../session/SessionState";
 import { useChat } from "./useChat";
 import { useVoice, type VoiceStatus } from "./useVoice";
@@ -37,9 +38,11 @@ function inr(paise: number | null | undefined): string {
 }
 
 function thumbUrl(o: OptionItem): string {
-  const local = `/frames/${o.sku_id}.webp`;
-  if (o.image_url) return `/img?u=${encodeURIComponent(o.image_url)}`;
-  return local;
+  return `/frames/${o.sku_id}.webp`;
+}
+
+function remoteThumbUrl(o: OptionItem): string | null {
+  return o.image_url ? `/img?u=${encodeURIComponent(o.image_url)}` : null;
 }
 
 const START_PROMPTS: { label: string; text: string }[] = [
@@ -97,8 +100,8 @@ function ProductCard({
           alt={o.title ?? o.sku_id}
           loading="lazy"
           onError={() => {
-            const local = `/frames/${o.sku_id}.webp`;
-            if (src !== local) setSrc(local);
+            const remote = remoteThumbUrl(o);
+            if (remote && src !== remote) setSrc(remote);
           }}
         />
       </div>
@@ -356,6 +359,13 @@ function ClarifyForm({
   const replies: [string, string][] = [];
   if (wants("frame_size")) replies.push(["Narrow", "Narrow frame size"], ["Medium", "Medium frame size"], ["Wide", "Wide frame size"]);
   if (wants("lens_mode")) replies.push(["Zero power · blue-cut", "Zero power, blue-cut lenses"], ["I have a prescription", "I have a prescription"]);
+  if (wants("lens")) replies.push(
+    ["Zero power", "Zero power"],
+    ["Blue-cut", "Blue-cut lens"],
+    ["Single vision", "Single vision lens"],
+    ["Bifocal", "Bifocal lens"],
+    ["Progressive", "Progressive lens"],
+  );
   if (wants("frame_type")) replies.push(["Full Rim", "Full Rim"], ["Half Rim", "Half Rim"], ["Rimless", "Rimless"]);
   if (wants("budget")) replies.push(["Under ₹2,000", "budget under ₹2,000"], ["Under ₹3,500", "budget under ₹3,500"], ["No budget limit", "no budget limit"]);
   if (wants("delivery")) replies.push(["Today", "deliver today"], ["Tomorrow", "deliver tomorrow"], ["This weekend", "deliver this weekend"], ["Anytime", "anytime delivery"]);
@@ -509,6 +519,67 @@ function MessageCard({
             >
               Add Rx &amp; Order
             </button>
+          </div>
+        </>
+      )}
+
+      {type === "cart" && (
+        <>
+          {(card.items ?? []).length === 0 ? (
+            <p className="rail-sub">
+              Your bag is empty. Open a frame on the Mirror and say "add this to my bag".
+            </p>
+          ) : (
+            <dl className="rail-kv cart-kv">
+              {(card.items ?? []).map((it, i) => (
+                <div key={`${it.id ?? it.sku_id ?? i}`}>
+                  <dt>
+                    {it.num ?? i + 1}. {it.title}
+                  </dt>
+                  <dd>
+                    {it.lens_label ?? "Lens to choose"}
+                    {it.rx_summary ? ` · Rx ${it.rx_summary}` : ""} · {inr(it.total_paise)}
+                    {" "}
+                    <button
+                      type="button"
+                      className="rail-chip"
+                      disabled={busy}
+                      onClick={() => onSend(`remove item ${it.num ?? i + 1} from my bag`)}
+                    >
+                      Remove
+                    </button>
+                  </dd>
+                </div>
+              ))}
+              {card.total_paise != null && (
+                <div>
+                  <dt>Bag total</dt>
+                  <dd>{card.total_label ?? inr(card.total_paise)}</dd>
+                </div>
+              )}
+            </dl>
+          )}
+          <div className="rail-actions">
+            {(card.items ?? []).length > 0 && (
+              <button
+                type="button"
+                className="rail-btn primary"
+                disabled={busy}
+                onClick={() => onSend("checkout my bag")}
+              >
+                Checkout bag
+              </button>
+            )}
+            {(card.items ?? []).length > 0 && (
+              <button
+                type="button"
+                className="rail-btn ghost"
+                disabled={busy}
+                onClick={() => onSend("clear my bag")}
+              >
+                Clear bag
+              </button>
+            )}
           </div>
         </>
       )}
@@ -975,8 +1046,14 @@ function ContextSyncStrip() {
     .map((c) => c.text ?? (c.label && c.value ? `${c.label}: ${c.value}` : c.label ?? ""))
     .filter(Boolean)
     .join(" | ");
-  const pinFromChat = constraintText.match(/\b(\d{6})\b/);
-  const effectivePin = /^\d{6}$/.test(pincode) ? pincode : pinFromChat ? pinFromChat[1] : "";
+  const pinRaw = String(constraints.find((c) => c.key === "pincode")?.value ?? "");
+  const pinFromText = constraintText.match(/\bPIN[:\s]+(\d{6})\b/i);
+  const pinFromChat = /^\d{6}$/.test(pinRaw) ? pinRaw : pinFromText ? pinFromText[1] : "";
+  const effectivePin = /^\d{6}$/.test(pincode) ? pincode : pinFromChat;
+  const budgetPaise = Number(constraints.find((c) => c.key === "budget_paise")?.value ?? NaN);
+  const budgetLabel = Number.isFinite(budgetPaise) && budgetPaise > 0
+    ? `₹${Math.round(budgetPaise / 100).toLocaleString("en-IN")}`
+    : "";
   const rxActive = rx.sph !== 0 || rx.cyl !== 0;
   const rxMode = String(constraints.find((c) => c.key === "rx_mode")?.value ?? "");
   const zeroPowerInChat =
@@ -1003,7 +1080,7 @@ function ContextSyncStrip() {
     setEditing(key);
   };
 
-  if (!effectivePin && !showRx && !editing) return null;
+  if (!effectivePin && !showRx && !editing && !budgetLabel) return null;
 
   return (
     <div className="rail-sync" aria-label="Saved order details">
@@ -1018,6 +1095,12 @@ function ContextSyncStrip() {
             <span className="rail-sync-k">PIN</span>
             <span className="rail-sync-v">{effectivePin}</span>
           </button>
+        )}
+        {budgetLabel && (
+          <span className="rail-sync-chip" title={`Budget: ${budgetLabel}`}>
+            <span className="rail-sync-k">Budget</span>
+            <span className="rail-sync-v">{budgetLabel}</span>
+          </span>
         )}
         {showRx && (
           <button
@@ -1165,11 +1248,13 @@ export default function ChatRail() {
     resetSession,
     mirrorActive,
     sessionUsage,
+    tuning,
   } = useSession();
   const open = chatOpen;
   const { busy, send, retry } = useChat();
   const voice = useVoice();
   const [draft, setDraft] = useState("");
+  const [toolbarHost, setToolbarHost] = useState<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   const toggleVoice = () => {
@@ -1186,6 +1271,28 @@ export default function ChatRail() {
       setChatOpen(true);
     }
   }, [mirrorActive, setChatOpen]);
+
+  useEffect(() => {
+    if (!mirrorActive || chatOpen) {
+      setToolbarHost(null);
+      return;
+    }
+    const find = () => document.getElementById("lm-picks-toolbar");
+    const existing = find();
+    if (existing) {
+      setToolbarHost(existing);
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      const el = find();
+      if (el) {
+        setToolbarHost(el);
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [mirrorActive, chatOpen]);
 
   useEffect(() => {
     const el = listRef.current;
@@ -1221,6 +1328,8 @@ export default function ChatRail() {
       className={`rail-voice-bar is-${voice.status}${voice.error && !voice.active ? " is-error" : ""}`}
       role="status"
       aria-live="polite"
+      title={voice.active ? VOICE_LABELS[voice.status] : voice.error ?? undefined}
+      aria-label={voice.active ? `Voice chat: ${VOICE_LABELS[voice.status]}` : voice.error ?? undefined}
     >
       <span className="rail-voice-eq" aria-hidden="true">
         <i />
@@ -1229,11 +1338,7 @@ export default function ChatRail() {
         <i />
       </span>
       <span className="rail-voice-label">{voice.active ? VOICE_LABELS[voice.status] : voice.error}</span>
-      {voice.active ? (
-        <button type="button" className="rail-voice-end" onClick={voice.stop}>
-          End
-        </button>
-      ) : (
+      {voice.active ? null : (
         <button type="button" className="rail-voice-end" onClick={() => void voice.start()}>
           Retry
         </button>
@@ -1268,31 +1373,60 @@ export default function ChatRail() {
 
   return (
     <div className={`cg-rail${open ? " is-open" : ""}`}>
+      {!open &&
+        toolbarHost &&
+        createPortal(
+          <div
+            className={`cg-toolbar-row${tuning ? " has-tuning" : ""}${
+              voice.error && !voice.active ? " has-voice-error" : ""
+            }`}
+          >
+            {tuning && (
+              <span className="tuning-pill toolbar-tuning" role="status" aria-live="polite">
+                <i className="tuning-spin" aria-hidden="true" />
+                Tuning picks
+              </span>
+            )}
+            {voiceBar}
+            <div className="cg-dock-actions">
+              <button
+                type="button"
+                className="cg-history-btn"
+                aria-expanded={false}
+                aria-label="Open chat"
+                onClick={() => setChatOpen(true)}
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                  <path d="M4 5h16M4 12h16M4 19h10" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+                <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                className="cg-new-btn"
+                aria-label="Start a new chat and clear session memory"
+                onClick={startNewChat}
+              >
+                <span aria-hidden="true">+</span> New Chat
+              </button>
+              <button
+                type="button"
+                className={`cg-voice-btn${voice.active ? " is-on" : ""}`}
+                aria-label={voice.active ? "Stop voice chat" : "Start voice chat"}
+                aria-pressed={voice.active}
+                onClick={toggleVoice}
+                disabled={voice.status === "connecting"}
+              >
+                <MicIcon />
+                <span>{voice.active ? "End" : "Voice"}</span>
+              </button>
+            </div>
+          </div>,
+          toolbarHost,
+        )}
+
       {!open && (
         <div className="cg-dock">
-          <div className="cg-dock-actions">
-            <button
-              type="button"
-              className="cg-history-btn"
-              aria-expanded={false}
-              aria-label="Open chat"
-              onClick={() => setChatOpen(true)}
-            >
-              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-                <path d="M4 5h16M4 12h16M4 19h10" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-              <span>Chat</span>
-            </button>
-            <button
-              type="button"
-              className="cg-new-btn"
-              aria-label="Start a new chat and clear session memory"
-              onClick={startNewChat}
-            >
-              <span aria-hidden="true">+</span> New Chat
-            </button>
-          </div>
-          {voiceBar}
           <form
             className="rail-composer cg-spotlight"
             onSubmit={(e) => {
@@ -1365,6 +1499,12 @@ export default function ChatRail() {
           </header>
 
           <ContextSyncStrip />
+          {tuning && (
+            <span className="tuning-pill rail-tuning" role="status" aria-live="polite">
+              <i className="tuning-spin" aria-hidden="true" />
+              Tuning picks
+            </span>
+          )}
           {voiceBar}
 
       <div className="rail-messages" ref={listRef} aria-live="polite">
@@ -1466,8 +1606,20 @@ export default function ChatRail() {
           aria-label="Message the ordering assistant"
         />
         {micButton}
-        <button type="submit" className="rail-btn primary" disabled={busy || !draft.trim()}>
-          {busy ? "Sending…" : "Send"}
+        <button
+          type="submit"
+          className="rail-btn primary rail-send-btn"
+          disabled={busy || !draft.trim()}
+          aria-label={busy ? "Sending message" : "Send message"}
+        >
+          {busy ? (
+            <span className="rail-send-spinner" aria-hidden="true" />
+          ) : (
+            <svg className="rail-send-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+              <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          )}
+          <span className="rail-send-label">{busy ? "Sending…" : "Send"}</span>
         </button>
       </form>
         </section>

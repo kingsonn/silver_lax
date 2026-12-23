@@ -24,7 +24,7 @@ def test_healthz():
 
 
 def test_seed_counts():
-    assert db.one("select count(*)::int c from catalog")["c"] == 757
+    assert db.one("select count(*)::int c from catalog")["c"] == 622
     assert db.one("select count(*)::int c from pin_eta")["c"] >= 150
     assert db.one("select count(*)::int c from offers_gold")["c"] == 8
     oos = db.one("select count(*)::int c from (select sku_id from sku_stock "
@@ -177,8 +177,8 @@ def test_frames_api_and_tryon_assets():
     r = c.get("/api/frames")
     assert r.status_code == 200
     frames = r.json()["frames"]
-    assert len(frames) == 757
-    assert len({f["id"] for f in frames}) == 757
+    assert len(frames) == 622
+    assert len({f["id"] for f in frames}) == 622
     assert all(not f["id"].isdigit() for f in frames)
     first = frames[0]
     assert c.get(f"/api/frames/{first['id']}").status_code == 200
@@ -493,7 +493,7 @@ def test_unified_delivery_check_asks_pin_then_answers():
 
 def test_unified_all_in_one_skips_gate_to_verified_matches():
     msg = ("Wide black rectangle, blue-cut, zero power, under ₹2,000, "
-           "deliver to Pune 411001 by Friday")
+           "deliver to Pune 411001 in 4 days")
     r = _eval_chat(msg)
     card = r.get("card") or {}
     assert card.get("card_type") == "verified_matches", card
@@ -529,13 +529,15 @@ def test_unified_mid_buy_style_tweak_preserves_pin_rx_budget():
 
 
 def test_unified_impossible_request_recovery_writes_zero_carts():
-    carts_before = db.one("select count(*)::int c from carts")["c"]
     sid = _mirror_session(_mirror_sku())
+    carts_before = db.one(
+        "select count(*)::int c from carts where session_id=%s", [sid])["c"]
     r = _eval_chat(
         "Wide black rectangle frames under ₹1,500 delivered by tomorrow", sid)
     card = r.get("card") or {}
     assert card.get("card_type") == "recovery", card
-    assert db.one("select count(*)::int c from carts")["c"] == carts_before
+    assert db.one(
+        "select count(*)::int c from carts where session_id=%s", [sid])["c"] == carts_before
 
 
 def test_typed_plan_browse_replaces_search_filters():
@@ -1003,3 +1005,198 @@ def test_dna_blue_wider_filters_colour_and_does_not_replay_old_picks():
     assert all("blue" in str(o.get("frame_color") or "").lower() for o in top)
     assert all(o.get("sku_id") != ref for o in top)
     assert any("blue" in str(x).lower() for x in (card.get("nudge_labels") or []))
+
+def test_filter_stack_replace_and_remove_in_one_chat():
+    sports = _eval_chat("Show me something I can wear for sports")
+    sid = sports["session_id"]
+    r1 = _eval_chat("Show me square frames", sid)
+    c1 = r1.get("card") or {}
+    assert c1.get("type") == "explore", r1
+    filters = _state_of(sid).get("search_filters") or {}
+    assert set(str(x).lower() for x in (filters.get("frame_shape") or [])) & {
+        "square", "rectangle"}, filters
+
+    r2 = _eval_chat("Show me something blue in color", sid)
+    assert (r2.get("card") or {}).get("type") == "explore", r2
+    filters = _state_of(sid).get("search_filters") or {}
+    assert set(str(x).lower() for x in (filters.get("frame_shape") or [])) & {
+        "square", "rectangle"}, filters
+    assert "blue" in [str(x).lower() for x in (filters.get("frame_color") or [])]
+
+    r3 = _eval_chat("Change the frame to something like a circular frame", sid)
+    assert (r3.get("card") or {}).get("type") == "explore", r3
+    filters = _state_of(sid).get("search_filters") or {}
+    shapes = [str(x).lower() for x in (filters.get("frame_shape") or [])]
+    assert set(shapes) & {"round", "round_frame", "circle", "circular"}, filters
+    assert not (set(shapes) & {"square", "rectangle"}), filters
+    assert "blue" in [str(x).lower() for x in (filters.get("frame_color") or [])]
+
+    r4 = _eval_chat("Remove the colour filter", sid)
+    assert (r4.get("card") or {}).get("type") == "explore", r4
+    filters = _state_of(sid).get("search_filters") or {}
+    assert not filters.get("frame_color"), filters
+
+
+def test_confirm_stage_atomic_field_edits_and_rollback():
+    sku = _mirror_sku()
+    sid = _eval_chat("hi")["session_id"]
+    ctx = {
+        "selected_sku": sku,
+        "appearance": {"face_shape": "oval", "complexion": "medium",
+                       "frame_size": "medium"},
+        "pincode": "560001",
+    }
+    _eval_chat("Order this: the frame that I'm wearing", sid, context=ctx)
+    _eval_chat("560001", sid, context=ctx)
+    r0 = _eval_chat("Zero power blue cut, anytime", sid, context=ctx)
+    assert (r0.get("card") or {}).get("type") == "confirm", r0
+    base = [(b["sku_id"], b.get("total_paise"))
+            for b in (_state_of(sid).get("basket") or [])]
+    assert base
+
+    r1 = _eval_chat("change the delivery to weekend", sid, context=ctx)
+    c1 = r1.get("card") or {}
+    assert c1.get("type") == "confirm", r1
+    st = _state_of(sid)
+    assert st.get("max_eta_days") is not None and st["max_eta_days"] >= 1
+    assert [(b["sku_id"], b.get("total_paise")) for b in (st.get("basket") or [])] == base
+
+    r2 = _eval_chat("Change the delivery to anytime", sid, context=ctx)
+    assert (r2.get("card") or {}).get("type") == "confirm", r2
+    st = _state_of(sid)
+    assert st.get("delivery_flexible") is True
+    assert st.get("deadline_iso") is None and st.get("max_eta_days") is None
+
+    r3 = _eval_chat("I want delivery in 5 days", sid, context=ctx)
+    assert (r3.get("card") or {}).get("type") == "confirm", r3
+    st = _state_of(sid)
+    assert st.get("max_eta_days") == 5
+    assert not st.get("delivery_flexible")
+
+    r4 = _eval_chat("Change the delivery to today", sid, context=ctx)
+    c4 = r4.get("card") or {}
+    st = _state_of(sid)
+    assert st.get("max_eta_days") == 5
+    assert c4.get("type") == "confirm" and c4.get("rolled_back") is True, r4
+    assert [(b["sku_id"], b.get("total_paise")) for b in (st.get("basket") or [])] == base
+
+    r5 = _eval_chat("Change PIN to 400076", sid, context=ctx)
+    c5 = r5.get("card") or {}
+    st = _state_of(sid)
+    assert st.get("pincode") == "560001"
+    assert c5.get("type") == "confirm" and c5.get("rolled_back") is True, r5
+    assert [(b["sku_id"], b.get("total_paise")) for b in (st.get("basket") or [])] == base
+
+    r6 = _eval_chat("Change the prescription to R -2.00 L +99.00", sid, context=ctx)
+    c6 = r6.get("card") or {}
+    st = _state_of(sid)
+    assert st.get("zero_power") is True
+    assert c6.get("type") == "confirm" and c6.get("rolled_back") is True, r6
+
+
+def test_bag_multi_frame_add_edit_remove_checkout_and_clear():
+    rows = db.query(
+        "select c.sku_id from catalog c join ("
+        "  select sku_id from sku_stock group by sku_id having sum(atp_qty) > 5"
+        ") s using (sku_id) where c.price_paise < 300000 "
+        "order by c.sku_id limit 2")
+    s1, s2 = rows[0]["sku_id"], rows[1]["sku_id"]
+    sid = _eval_chat("hi")["session_id"]
+    ctx = {
+        "selected_sku": s1,
+        "appearance": {"face_shape": "oval", "complexion": "medium",
+                       "frame_size": "medium"},
+    }
+    r1 = _eval_chat("Add this frame to my bag", sid, context=ctx)
+    c1 = r1.get("card") or {}
+    assert c1.get("type") == "cart", r1
+    assert [i["sku_id"] for i in c1["items"]] == [s1]
+    st = _state_of(sid)
+    assert len(st.get("cart") or []) == 1
+
+    r2 = _eval_chat("I want to buy two frames", sid,
+                    context=dict(ctx, selected_sku=s2))
+    c2 = r2.get("card") or {}
+    assert c2.get("type") == "cart", r2
+    assert _state_of(sid).get("multi_buy_target") == 2
+
+    r3 = _eval_chat("Add this frame to my bag", sid,
+                    context=dict(ctx, selected_sku=s2))
+    c3 = r3.get("card") or {}
+    assert c3.get("type") == "cart", r3
+    assert len(c3["items"]) == 2
+    assert {i["sku_id"] for i in c3["items"]} == {s1, s2}
+    assert _state_of(sid).get("multi_buy_target") is None
+
+    r4 = _eval_chat("remove item 1 from my cart", sid, context=ctx)
+    c4 = r4.get("card") or {}
+    assert c4.get("type") == "cart", r4
+    assert len(c4["items"]) == 1
+
+    r5 = _eval_chat("checkout my bag", sid, context=ctx)
+    c5 = r5.get("card") or {}
+    assert c5.get("type") == "clarify", r5
+    assert "pincode" in (c5.get("missing") or [])
+
+    r6 = _eval_chat("560001", sid, context=dict(ctx, pincode="560001"))
+    c6 = r6.get("card") or {}
+    assert c6.get("type") in ("clarify", "confirm"), r6
+    remaining = _state_of(sid).get("cart") or []
+    assert len(remaining) == 1
+    assert _state_of(sid).get("basket_from_cart") or \
+        (c6.get("type") == "clarify" and (c6.get("missing") or []))
+
+    if c6.get("type") == "clarify":
+        r7 = _eval_chat("Zero power, anytime", sid,
+                        context=dict(ctx, pincode="560001"))
+        c7 = r7.get("card") or {}
+    else:
+        c7 = c6
+    assert c7.get("type") == "confirm", r7 if c6.get("type") == "clarify" else r6
+
+    r8 = _eval_chat("yes, place the order", sid,
+                    context=dict(ctx, pincode="560001"))
+    c8 = r8.get("card") or {}
+    assert c8.get("type") == "order" and c8.get("cart_id"), r8
+    st = _state_of(sid)
+    assert st.get("cart") == []
+    assert st.get("basket_from_cart") is False
+
+
+def test_context_patch_waits_for_writer_and_keeps_pincode():
+    import json
+    import threading
+    import time
+
+    sku = _mirror_sku()
+    sid = _eval_chat("hi")["session_id"]
+    locked = threading.Event()
+
+    def writer():
+        with db.pool().connection() as conn:
+            with conn.transaction():
+                row = conn.execute(
+                    "select state from sessions where session_id::text = %s for update",
+                    [sid]).fetchone()
+                st = row[0] or {}
+                st["pincode"] = "110001"
+                conn.execute(
+                    "update sessions set state = %s, updated_at = now() "
+                    "where session_id::text = %s", [json.dumps(st), sid])
+                locked.set()
+                time.sleep(0.8)
+
+    t = threading.Thread(target=writer)
+    t.start()
+    assert locked.wait(5)
+    r = c.patch(
+        f"/api/sessions/{sid}/context", headers=EVAL,
+        json={"selected_sku": sku,
+              "appearance": {"face_shape": "round", "complexion": "medium",
+                             "frame_size": "medium"}})
+    t.join(5)
+    assert r.status_code == 200, r.text
+    st = _state_of(sid)
+    assert st.get("pincode") == "110001", st
+    assert st.get("selected_sku") == sku, st
+    assert (st.get("appearance") or {}).get("face_shape") == "round", st

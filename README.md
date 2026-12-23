@@ -221,7 +221,7 @@ All settings are environment variables (see `.env.example`): `DATABASE_URL` + `S
 ```
 app/            agent, guard, intent parser, LLM client, skills, FastAPI app + frames API
 frontend/       Vite + React + TypeScript app (Mirror Try-On, Shop, AI Stylist chat)
-frontend/public/frames/     757 frame WebP cutouts and lens masks (catalog records come from Supabase frame_profiles)
+frontend/public/frames/     622 frame WebP cutouts and lens masks, straight-front aligned cutouts only (filtered from 757; catalog records come from Supabase frame_profiles)
 frontend/public/mediapipe/  FaceLandmarker WASM + model
 db/             schema.sql (catalog, sku_stock, pin_eta, offers_gold, trace_logs, RPCs), seed.py
 evals/          run_evals.py — conversation evals

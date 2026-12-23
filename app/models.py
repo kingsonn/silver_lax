@@ -19,10 +19,34 @@ from pydantic import BaseModel, ConfigDict, Field
 import app.style_graph as style_graph
 
 Act = Literal["BROWSE", "REFINE_DELTA", "CHECK_FACT", "ORDER", "CONFIRM",
-              "CANCEL", "CLARIFY", "CHITCHAT"]
+              "CANCEL", "CLARIFY", "CHITCHAT", "CART"]
+CartOp = Literal["add", "view", "remove", "clear", "checkout", "multi_buy",
+                 "apply_rx", "set_lens"]
 ScopeOp = Literal["REPLACE_SEARCH", "NARROW_SEARCH", "CLEAR_FILTER", "NONE"]
 FactTarget = Literal["delivery_eta", "stock", "price_quote", "rx_compat",
                      "offers"]
+
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_HINGLISH_WORD_RE = re.compile(
+    r"\b(?:aap|aapka|aapki|aapke|aapko|nahi|nahin|kya|mujhe|samajh|bata|"
+    r"batayein|karenge|karna|dijiye|chahiye|hai|hain|kaise|wala|wale|"
+    r"matlab|kijiye|hoga|hogi|milega|milegi)\b", re.I)
+
+
+def _reply_language_ok(text: Optional[str], message: Optional[str]) -> bool:
+    """Drop LLM reply text that switches language away from a Latin-script
+    English message (Hindi script or romanised Hindi when the user wrote none)."""
+    if not text:
+        return True
+    msg = message or ""
+    if _DEVANAGARI_RE.search(msg):
+        return True
+    if _DEVANAGARI_RE.search(text):
+        return False
+    if _HINGLISH_WORD_RE.search(text) and not _HINGLISH_WORD_RE.search(msg):
+        return False
+    return True
 
 
 class TurnPlan(BaseModel):
@@ -34,6 +58,8 @@ class TurnPlan(BaseModel):
     search_patch: dict[str, Any] = Field(default_factory=dict)
     user_patch: dict[str, Any] = Field(default_factory=dict)
     explicit_keeps: list[str] = Field(default_factory=list)
+    remove_filters: list[str] = Field(default_factory=list)
+    remove_values: dict[str, list[str]] = Field(default_factory=dict)
     occasion_nodes: list[str] = Field(default_factory=list)
     vibe_nodes: list[str] = Field(default_factory=list)
     functional_nodes: list[str] = Field(default_factory=list)
@@ -43,6 +69,10 @@ class TurnPlan(BaseModel):
     frame_material: list[str] = Field(default_factory=list)
     rim_type: list[str] = Field(default_factory=list)
     continuous_targets: dict[str, Any] = Field(default_factory=dict)
+    cart_op: Optional[CartOp] = None
+    cart_qty: Optional[int] = None
+    cart_all: bool = False
+    cart_selector: Optional[str] = None
     reply_summary: Optional[str] = None
 
 
@@ -50,7 +80,8 @@ _SEARCH_FILTER_KEYS = ("frame_shape", "frame_color", "frame_material",
                        "frame_size", "frame_type", "style_deltas", "gender",
                        "ontology", "continuous_targets", "explicit_avoids")
 _USER_FACT_KEYS = ("pincode", "city", "rx_mode", "rx_values", "budget_inr",
-                   "deadline_days", "appearance", "selected_sku")
+                   "deadline_days", "delivery_flexible", "appearance",
+                   "selected_sku")
 
 _LEGACY_FILTER_MAP = {
     "shapes": "frame_shape",
@@ -170,6 +201,8 @@ def _user_patch_from_slots(slots: dict, message: str, today: date) -> dict:
             patch["deadline_days"] = max(0, (d - today).days)
         except Exception:
             pass
+    elif slots.get("delivery_flexible") or slots.get("delivery_anytime"):
+        patch["delivery_flexible"] = True
     if slots.get("zero_power") or slots.get("rx_mode") == "ZERO_POWER":
         patch["rx_mode"] = "ZERO_POWER"
     elif slots.get("rx") or slots.get("rx_mode") == "PRESCRIPTION":
@@ -184,6 +217,109 @@ def _user_patch_from_slots(slots: dict, message: str, today: date) -> dict:
 _BUY_INTENT_RE = re.compile(
     r"^\s*(?:i\s+want|i\s+need|i'd\s+like|i\s+would\s+like|buy|order|purchase)\b"
     r"|\b(mujhe|chahiye|chaiye)\b", re.I)
+
+
+from app.cart import lens_from_text as _lens_from_text
+
+_CART_NOUN = r"(?:cart|bag|basket)"
+_CART_ADD_RE = re.compile(
+    r"\b(?:add|put|save|stash|throw|drop|move)\b[^.?!]{0,60}\b(?:to|in|into)\s+"
+    r"(?:my\s+|the\s+)?" + _CART_NOUN + r"\b"
+    r"|\b(?:add|put|save)\s+(?:it|this|that|them|these)?\s*(?:to\s+)?(?:my\s+|the\s+)?"
+    + _CART_NOUN + r"\b"
+    r"|\b(?:bag|cart)\s+(?:it|this|that|them|these)\b"
+    r"|\b(?:cart|bag)\s*me\b"
+    r"|\b(?:add|put|daal|daalo)\b[^.?!]{0,40}\b(?:cart|bag)\s*me\b",
+    re.I)
+_CART_CLEAR_RE = re.compile(
+    r"\b(?:clear|empty|reset|wipe|remove\s+all|delete\s+all|throw\s+away)\b"
+    r"[^.?!]{0,30}\b" + _CART_NOUN + r"\b", re.I)
+_CART_VIEW_RE = re.compile(
+    r"\b(?:show|view|see|open|display|check|list|what(?:'s| is| are)\s+(?:in|inside)|"
+    r"what\s+do\s+i\s+have\s+in)\b[^.?!]{0,25}\b(?:my\s+|the\s+)?" + _CART_NOUN + r"\b"
+    r"|\bmy\s+" + _CART_NOUN + r"\b"
+    r"|\b" + _CART_NOUN + r"\s+(?:contents|items|summary)\b", re.I)
+_CART_CHECKOUT_RE = re.compile(
+    r"\b(?:check\s*out|checkout|finali[sz]e\s+(?:the\s+|my\s+)?(?:order|cart|bag)?|"
+    r"place\s+(?:the\s+|my\s+)?order|complete\s+(?:the\s+|my\s+)?order|"
+    r"order\s+(?:my\s+|the\s+)?(?:cart|bag|everything|all)|"
+    r"buy\s+(?:everything|all)(?:\s+in\s+(?:my\s+|the\s+)?(?:cart|bag))?|"
+    r"pay\s+for\s+(?:my\s+|the\s+)?(?:cart|bag|order|everything|all))\b", re.I)
+_CART_REMOVE_CART_RE = re.compile(
+    r"\b(?:remove|delete|drop|take\s+out|get\s+rid\s+of|throw\s+out)\b[^.?!]{0,80}"
+    r"\b(?:from|out\s+of|off)\s+(?:my\s+|the\s+)?" + _CART_NOUN + r"\b", re.I)
+_CART_REMOVE_ITEM_RE = re.compile(
+    r"\b(?:remove|delete|drop|take\s+out)\b[^.?!]{0,50}"
+    r"(?:\bitem\s*#?\d+\b|\bthe\s+\w+\s+(?:one|frame|pair|product|glasses)\b|"
+    r"\bthe\s+(?:first|second|third|fourth|last|other)\s+(?:one|frame|item)\b|"
+    r"\b(?:this|that)\s+(?:item|one|frame)\b)", re.I)
+_CART_MULTI_RE = re.compile(
+    r"\b(?:buy|order|get|purchase|take)\s+(?:a\s+)?(two|three|four|five|\d+)\s+"
+    r"(?:more\s+)?(?:frames?|pairs?|glasses|spectacles|eyeglasses|specs)\b", re.I)
+_CART_WANT_N_RE = re.compile(
+    r"\b(?:want|wanna|need|would\s+like|'d\s+like)\s+(?:to\s+(?:buy|order|get|take)\s+)?"
+    r"(?:a\s+)?(two|three|four|five|\d+)\s+(?:more\s+)?"
+    r"(?:frames?|pairs?|glasses|spectacles|eyeglasses|specs)\b", re.I)
+_APPLY_ALL_RE = re.compile(
+    r"\b(?:apply|use|set|put|copy|give|same)\b[^.?!]{0,50}\b(?:all|every|everyone|both|each|whole|entire)\b"
+    r"|\b(?:to|for)\s+all\s+(?:the\s+|my\s+)?(?:products?|items?|frames?|glasses|people|persons|cart|bag)\b",
+    re.I)
+_NUM_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+              "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+
+
+def apply_all_phrase(message: str) -> bool:
+    return bool(_APPLY_ALL_RE.search(message or ""))
+
+
+def _parse_cart_intent(message: str, slots: dict, state: dict) -> dict | None:
+    q = (message or "").lower().strip()
+    if not q:
+        return None
+    has_cart = bool(state.get("cart"))
+    mentions_cart = bool(re.search(_CART_NOUN, q))
+    if _CART_ADD_RE.search(q):
+        return {"op": "add", "selector": message}
+    if _CART_CLEAR_RE.search(q):
+        return {"op": "clear", "selector": message}
+    if _CART_CHECKOUT_RE.search(q):
+        awaiting = state.get("awaiting")
+        cart_checkout = bool(state.get("cart_checkout"))
+        direct_pending = awaiting in ("details", "confirm") and not cart_checkout
+        if mentions_cart or (has_cart and not direct_pending):
+            return {"op": "checkout", "selector": message}
+        if has_cart and re.search(r"\b(check\s*out|checkout|finali[sz]e|"
+                                  r"order\s+(?:my\s+|the\s+)?(?:cart|bag|everything|all)|"
+                                  r"buy\s+(?:everything|all))\b", q):
+            return {"op": "checkout", "selector": message}
+    m = _CART_MULTI_RE.search(q) or _CART_WANT_N_RE.search(q)
+    if m and not re.search(r"\b(?:show|find|browse|search|suggest|see)\b", q):
+        raw_n = m.group(1)
+        n = _NUM_WORDS.get(raw_n, None)
+        if n is None:
+            try:
+                n = int(raw_n)
+            except (TypeError, ValueError):
+                n = None
+        if n and n >= 2:
+            return {"op": "multi_buy", "qty": min(int(n), 10), "selector": message}
+    if _CART_REMOVE_CART_RE.search(q) or (
+            has_cart and _CART_REMOVE_ITEM_RE.search(q)
+            and not re.search(r"\b(?:show|find|browse|search|filter)\b", q)):
+        return {"op": "remove", "selector": message}
+    if _CART_VIEW_RE.search(q):
+        return {"op": "view", "selector": message}
+    if has_cart:
+        rx_signal = bool(slots.get("rx") or slots.get("rx_mode")
+                         or slots.get("prescription_lens"))
+        lens = _lens_from_text(q)
+        if rx_signal and _APPLY_ALL_RE.search(q):
+            return {"op": "apply_rx", "all": True, "selector": message}
+        if lens and re.search(r"\b(change|set|make|switch|use|update|put|replace|apply|give)\b", q):
+            all_sel = bool(re.search(r"\b(all|every|everything|both|whole)\b", q))
+            return {"op": "set_lens", "all": all_sel, "lens": lens,
+                    "selector": message}
+    return None
 
 
 def compile_plan(message: str, slots: dict, state: dict,
@@ -217,6 +353,17 @@ def compile_plan(message: str, slots: dict, state: dict,
     explicit_avoids = _merged("explicit_avoids")
     frame_shape = [s for s in (style_graph.canonical_shape(x, vocab)
                                for x in _merged("frame_shape")) if s]
+    # "Oval face" describes the wearer, never a frame shape — drop LLM shapes
+    # that only appear next to "face" in the message.
+    face_shape_words = {m.group(1).lower() for m in re.finditer(
+        r"\b(oval|round|square|heart|diamond|oblong|rectangular|rectangle|"
+        r"triangular|triangle)\s+(?:shaped\s+)?face\b", q)}
+    if face_shape_words:
+        frame_shape = [
+            s for s in frame_shape
+            if not (str(s).lower() in face_shape_words and not re.search(
+                r"\b" + re.escape(str(s).lower())
+                + r"\b(?!\s+(?:shaped\s+)?face)", q))]
     frame_color = list(dict.fromkeys(str(c).lower() for c in _merged("frame_color")))
     frame_material = []
     for m in _merged("frame_material"):
@@ -232,6 +379,8 @@ def compile_plan(message: str, slots: dict, state: dict,
     continuous.update(det.get("continuous_targets") or {})
     continuous.update((llm or {}).get("continuous_targets") or {})
     reply_summary = (llm or {}).get("reply_summary") or det.get("reply_summary")
+    if not _reply_language_ok(reply_summary, message):
+        reply_summary = None
 
     search_patch = _search_patch_from_slots(slots)
     # Hedged continuous asks ("barely pink transparent", "between round and
@@ -275,6 +424,53 @@ def compile_plan(message: str, slots: dict, state: dict,
         search_patch["continuous_targets"] = continuous
     has_semantic = bool(ontology or explicit_avoids or continuous)
 
+    # Negated values ("not square", "without blue") must neither stay in the
+    # positive patch nor silently survive as filters.
+    neg_values: dict[str, list[str]] = {}
+    for src in (det.get("negated_values"), slots.get("negated_values")):
+        if not isinstance(src, dict):
+            continue
+        for k, vals in src.items():
+            bucket = neg_values.setdefault(k, [])
+            for v in vals or []:
+                lv = str(v).strip().lower()
+                if lv and lv not in bucket:
+                    bucket.append(lv)
+    if neg_values.get("frame_shape"):
+        neg_shapes = set(neg_values["frame_shape"])
+        frame_shape = [s for s in frame_shape if str(s).lower() not in neg_shapes]
+        if "frame_shape" in search_patch:
+            left = [s for s in search_patch["frame_shape"]
+                    if str(s).lower() not in neg_shapes]
+            if left:
+                search_patch["frame_shape"] = left
+            else:
+                search_patch.pop("frame_shape", None)
+    if neg_values.get("frame_color"):
+        neg_colors = set(neg_values["frame_color"])
+        frame_color = [c for c in frame_color if str(c).lower() not in neg_colors]
+        if "frame_color" in search_patch:
+            left = [c for c in search_patch["frame_color"]
+                    if str(c).lower() not in neg_colors]
+            if left:
+                search_patch["frame_color"] = left
+            else:
+                search_patch.pop("frame_color", None)
+    remove_filters = [k for k in (slots.get("filter_removals") or [])
+                      + ((llm or {}).get("remove_filters") or [])
+                      if k in _SEARCH_FILTER_KEYS]
+    remove_filters = list(dict.fromkeys(remove_filters))
+    remove_values = copy.deepcopy(neg_values)
+    for k, vals in ((llm or {}).get("remove_values") or {}).items():
+        if k in _SEARCH_FILTER_KEYS:
+            bucket = remove_values.setdefault(k, [])
+            for v in vals or []:
+                lv = str(v).strip().lower()
+                if lv and lv not in bucket:
+                    bucket.append(lv)
+    # A pure "remove the colour filter" / "not blue" turn drops fields only.
+    pure_removal = bool((remove_filters or remove_values) and not search_patch)
+
     user_patch = _user_patch_from_slots(slots, msg, today)
     if llm:
         for k, v in (llm.get("user_patch") or {}).items():
@@ -291,6 +487,7 @@ def compile_plan(message: str, slots: dict, state: dict,
         frame_shape=frame_shape, frame_color=frame_color,
         frame_material=frame_material, rim_type=rim_type,
         continuous_targets=continuous, reply_summary=reply_summary,
+        remove_filters=remove_filters, remove_values=remove_values,
     )
 
     def make(act: str, scope_op: str, fact_target: Optional[str] = None):
@@ -302,13 +499,58 @@ def compile_plan(message: str, slots: dict, state: dict,
     if _CANCEL_RE.search(q):
         return make("CANCEL", "CLEAR_FILTER")
     if slots.get("affirmative") and (
-            state.get("awaiting") == "confirm" or state.get("basket")):
+            state.get("awaiting") == "confirm" or state.get("cart_checkout")
+            and state.get("basket")):
         return make("CONFIRM", "NONE")
+    # --- shopping bag (cart) intents, before generic filter/order parsing ---
+    cart_det = _parse_cart_intent(msg, slots, state)
+    llm_act = (llm or {}).get("act")
+    cart_op = (cart_det or {}).get("op")
+    if not cart_op and llm_act == "CART":
+        llm_op = (llm or {}).get("cart_op")
+        has_cart = bool(state.get("cart"))
+        mentions_bag = bool(re.search(_CART_NOUN, q))
+        wants_add = llm_op == "add" and (
+            mentions_bag or slots.get("selected_sku")
+            or slots.get("use_context_sku"))
+        if wants_add:
+            cart_op = "add"
+        elif has_cart and llm_op in (
+                "view", "remove", "clear", "checkout", "multi_buy",
+                "apply_rx", "set_lens"):
+            cart_op = llm_op
+        elif has_cart:
+            cart_op = "view"
+    if cart_op:
+        plan = make("CART", "NONE")
+        plan.cart_op = cart_op
+        qty = (cart_det or {}).get("qty") or (llm or {}).get("cart_qty")
+        if qty:
+            try:
+                qty = max(1, min(int(qty), 10))
+            except (TypeError, ValueError):
+                qty = None
+        plan.cart_qty = qty
+        plan.cart_all = bool((cart_det or {}).get("all")
+                             or (llm or {}).get("cart_all"))
+        sel = (cart_det or {}).get("selector") or (llm or {}).get("cart_selector") or msg
+        plan.cart_selector = str(sel)[:300]
+        return plan
     if _CLEAR_RE.search(q):
         return make("BROWSE", "CLEAR_FILTER")
+    if pure_removal:
+        has_filters = bool(state.get("search_filters") or state.get("shapes")
+                           or state.get("colors"))
+        return make("REFINE_DELTA" if has_filters else "BROWSE", "CLEAR_FILTER")
 
-    # CHECK_FACT: one precise fact, never an order.
-    delivery_q = bool(_DELIVERY_Q_RE.search(msg))
+    # CHECK_FACT: one precise fact, never an order. A delivery edit is never
+    # a question even though it contains the words "delivery to".
+    delivery_edit = bool(
+        user_patch.get("deadline_days") is not None
+        or user_patch.get("delivery_flexible")
+        or (slots.get("edit") and (slots.get("deadline_iso")
+                                   or slots.get("delivery_flexible"))))
+    delivery_q = bool(_DELIVERY_Q_RE.search(msg)) and not delivery_edit
     if not search_patch and not slots.get("dna_delta"):
         if delivery_q:
             return make("CHECK_FACT", "NONE", "delivery_eta")
@@ -331,7 +573,8 @@ def compile_plan(message: str, slots: dict, state: dict,
             or slots.get("payment_status") or slots.get("basket_choice")
             or slots.get("gold_choice")
             or (awaiting in ("details", "confirm")
-                and not _REPLACE_RE.search(q)
+                and not (_REPLACE_RE.search(q)
+                         and (search_patch or slots.get("dna_delta")))
                 and (user_patch or slots.get("lens_type")
                      or slots.get("blue_cut") or slots.get("zero_power")
                      or slots.get("frame_type") or slots.get("rx_mode")
@@ -343,6 +586,7 @@ def compile_plan(message: str, slots: dict, state: dict,
                      or slots.get("lightweight") or slots.get("use_case")))
             or (_ORDER_RE.search(q) and not slots.get("dna_delta")
                 and not delivery_q)
+            or bool(slots.get("wearers"))
             or (search_patch and user_patch.get("budget_inr") is not None
                 and ("deadline_days" in user_patch or "rx_mode" in user_patch))):
         if slots.get("affirmative") and awaiting != "confirm" and not (
@@ -376,7 +620,23 @@ def compile_plan(message: str, slots: dict, state: dict,
         refine_ref = bool(re.search(
             r"\b(also|too|as well|keep|same|but|instead|only|make\s+(?:it|them)|"
             r"change|more)\b", q)) and bool(state.get("search_filters"))
-        if llm_act in ("BROWSE", "REFINE_DELTA"):
+        explicit_search = bool(re.search(
+            r"\b(frames?|glasses|spectacles|sunglass(?:es)?|eyewear|shapes?|"
+            r"styles?|types?|designs?|models?|collection)\b", q))
+        # A lens/power detail alone ("Zero power lenses.") is a buying detail,
+        # not a new search — keep the active shape/colour/size filters.
+        lens_only = (not search_patch and not has_semantic
+                     and bool(re.search(
+                         r"\b(zero[\s-]?power|blue[\s-]?cut|single\s+vision|"
+                         r"bifocal|progressive|prescription|power|lens(?:es)?)\b", q)))
+        if lens_only and not explicit_search and state.get("search_filters") \
+                and not re.search(
+                    r"\b(new|different|another|other|from\s+scratch|"
+                    r"start\s+over|show|browse|all)\b", q):
+            return make("ORDER" if awaiting == "details" else "BROWSE", "NONE")
+        if explicit_search and not _EDIT_RE.search(q) and not refine_ref:
+            act = "BROWSE"
+        elif llm_act in ("BROWSE", "REFINE_DELTA"):
             act = llm_act
         elif has_semantic:
             act = "REFINE_DELTA" if refine_ref else "BROWSE"
@@ -390,8 +650,24 @@ def compile_plan(message: str, slots: dict, state: dict,
                 user_patch.get("budget_inr") is not None
                 or user_patch.get("deadline_days") is not None):
             return make("ORDER", "NARROW_SEARCH")
+        # Attribute-only updates ("show me something blue in color") stack on
+        # the active search instead of wiping shape/ontology filters.
+        attr_only = bool(
+            search_patch and not has_semantic
+            and state.get("search_filters")
+            and set(search_patch) <= {"frame_shape", "frame_color",
+                                      "frame_material", "frame_size",
+                                      "frame_type"}
+            and not re.search(
+                r"\b(frames?|glasses|spectacles|sunglass(?:es)?|eyewear|"
+                r"shapes?|styles?|types?|designs?|models?|collection|new|"
+                r"different|another|other|from\s+scratch|start\s+over)\b", q))
+        if attr_only:
+            act = "REFINE_DELTA"
         llm_scope = (llm or {}).get("scope_op")
-        if act == "REFINE_DELTA":
+        if re.search(r"\bonly\b", q) and state.get("search_filters"):
+            scope = "REPLACE_SEARCH"
+        elif act == "REFINE_DELTA":
             scope = "NARROW_SEARCH"
         elif llm_scope == "CLEAR_FILTER":
             scope = "CLEAR_FILTER"
@@ -407,10 +683,12 @@ def compile_plan(message: str, slots: dict, state: dict,
 def _normalise_legacy(prev: dict):
     user_facts = dict(prev.get("user_facts") or {})
     filters = dict(prev.get("search_filters") or {})
+    # Always backfill durable facts that only exist as flat legacy slots; a
+    # non-empty user_facts dict used to block this and lose the PIN after Rx.
+    for k in ("pincode", "selected_sku", "appearance"):
+        if prev.get(k) not in (None, "", {}) and not user_facts.get(k):
+            user_facts[k] = copy.deepcopy(prev[k])
     if not prev.get("user_facts"):
-        for k in ("pincode", "selected_sku", "appearance"):
-            if prev.get(k) not in (None, "", {}):
-                user_facts.setdefault(k, prev[k])
         if prev.get("delivery_city"):
             user_facts.setdefault("city", prev["delivery_city"])
         if prev.get("budget_paise") is not None:
@@ -450,19 +728,49 @@ def reduce_state(prev_state: Optional[dict], plan: TurnPlan,
     for k, v in plan.user_patch.items():
         if k in _USER_FACT_KEYS and v is not None:
             user_facts[k] = v
+    if plan.user_patch.get("deadline_days") is not None:
+        user_facts.pop("delivery_flexible", None)
+    if user_facts.get("delivery_flexible"):
+        user_facts.pop("deadline_days", None)
+
+    def _drop_values(current: dict, rv: dict):
+        for k, vals in (rv or {}).items():
+            if k not in current:
+                continue
+            want = {str(v).strip().lower() for v in vals or []}
+            cur = current[k]
+            if isinstance(cur, list):
+                left = [x for x in cur if str(x).strip().lower() not in want]
+                if left:
+                    current[k] = left
+                else:
+                    current.pop(k, None)
+            elif str(cur).strip().lower() in want:
+                current.pop(k, None)
+
+    def _drop_keys(current: dict, keys):
+        for k in keys or []:
+            current.pop(k, None)
 
     if plan.scope_op == "REPLACE_SEARCH":
         old = dict(filters)
         filters = {k: old[k] for k in plan.explicit_keeps if k in old}
+        _drop_keys(filters, plan.remove_filters)
         for k, v in plan.search_patch.items():
             if v not in (None, [], {}):
                 filters[k] = copy.deepcopy(v)
+        _drop_values(filters, plan.remove_values)
     elif plan.scope_op == "NARROW_SEARCH":
+        _drop_keys(filters, plan.remove_filters)
+        _drop_values(filters, plan.remove_values)
         for k, v in plan.search_patch.items():
             if v not in (None, [], {}):
                 filters[k] = copy.deepcopy(v)
     elif plan.scope_op == "CLEAR_FILTER":
-        if plan.search_patch:
+        if plan.remove_filters or plan.remove_values:
+            _drop_keys(filters, plan.remove_filters)
+            _drop_values(filters, plan.remove_values)
+        elif plan.search_patch:
             for k in plan.search_patch:
                 filters.pop(k, None)
         else:
@@ -490,8 +798,14 @@ def reduce_state(prev_state: Optional[dict], plan: TurnPlan,
     if "budget_inr" in user_facts and user_facts["budget_inr"] is not None:
         state["budget_paise"] = int(user_facts["budget_inr"]) * 100
         state["budget_inr"] = int(user_facts["budget_inr"])
-    if "deadline_days" in user_facts:
-        state.setdefault("max_eta_days", user_facts["deadline_days"])
+    if user_facts.get("delivery_flexible"):
+        state["delivery_flexible"] = True
+        state.pop("max_eta_days", None)
+        state.pop("deadline_iso", None)
+    elif "deadline_days" in user_facts:
+        state["max_eta_days"] = user_facts["deadline_days"]
+        if state.get("delivery_flexible"):
+            state["delivery_flexible"] = False
     if "rx_mode" in user_facts:
         if user_facts["rx_mode"] == "ZERO_POWER":
             state["zero_power"] = True

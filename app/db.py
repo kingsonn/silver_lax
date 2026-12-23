@@ -1,4 +1,5 @@
 import json
+import os
 
 import psycopg
 import psycopg_pool
@@ -6,6 +7,7 @@ import psycopg_pool
 import app.config as cfg
 
 _pool = None
+POOL_TIMEOUT_S = float(os.environ.get("POOL_TIMEOUT_S", "5"))
 
 
 def pool():
@@ -13,7 +15,10 @@ def pool():
     if _pool is None:
         _pool = psycopg_pool.ConnectionPool(
             cfg.DATABASE_URL, min_size=1, max_size=8, open=True,
-            kwargs={"prepare_threshold": None, "autocommit": True})
+            timeout=POOL_TIMEOUT_S, max_lifetime=300.0, max_idle=120.0,
+            check=psycopg_pool.ConnectionPool.check_connection,
+            kwargs={"prepare_threshold": None, "autocommit": True,
+                    "connect_timeout": int(POOL_TIMEOUT_S)})
     return _pool
 
 

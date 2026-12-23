@@ -6,12 +6,14 @@ Per turn: security scan → deterministic intent (LLM only when ambiguous)
 Never writes to carts without explicit user confirmation, and every
 failure returns an actionable card instead of a raw error.
 """
+import copy
 import hashlib
 import json
 import re
 import time
 from datetime import date, timedelta
 
+import app.cart as cart
 import app.db as db
 import app.guard as guard
 import app.intent as intent
@@ -118,10 +120,24 @@ def _bind_customer(state, customer_id):
         state.setdefault("rx_mode", "saved_rx")
 
 
-def _persist(session_id, state):
-    db.execute("update sessions set state = %s, updated_at = now() "
-               "where session_id::text = %s",
-               [json.dumps(state, default=str), session_id])
+def _persist(session_id, state, trace_rows=None):
+    """Write session state under a row lock, folding in any Mirror context
+    that arrived from a concurrent PATCH while this turn was being computed."""
+    with db.pool().connection() as c:
+        with c.transaction():
+            row = c.execute(
+                "select state from sessions where session_id::text = %s for update",
+                [session_id]).fetchone()
+            if row:
+                ctx = (row[0] or {}).get("mirror_context")
+                if isinstance(ctx, dict) and ctx:
+                    _apply_context(state, ctx)
+            c.execute("update sessions set state = %s, updated_at = now() "
+                      "where session_id::text = %s",
+                      [json.dumps(state, default=str), session_id])
+            if trace_rows:
+                with c.cursor() as cur:
+                    cur.executemany(skills.TRACE_INSERT, trace_rows)
 
 
 _APPEARANCE_ALIASES = {
@@ -319,26 +335,28 @@ def session_usage(session_id):
 
 def update_session_context(session_id, context):
     """PATCH /api/sessions/{id}/context: persist Mirror context into state."""
-    row = db.one("select session_id::text as sid, state from sessions "
-                 "where session_id::text = %s", [session_id])
-    if not row:
-        try:
-            row = db.one(
-                "insert into sessions (session_id, user_ref, state) "
-                "values (%s::uuid, 'ui', %s::jsonb) "
-                "on conflict (session_id) do update set user_ref = sessions.user_ref "
-                "returning session_id::text as sid, state",
-                [session_id, json.dumps({"history": []})])
-        except Exception:
-            return None
-        if not row:
-            return None
-    state = row.get("state") or {}
-    state.setdefault("history", [])
-    _apply_context(state, context)
-    _persist(row["sid"], state)
+    try:
+        with db.pool().connection() as c:
+            with c.transaction():
+                row = c.execute(
+                    "insert into sessions (session_id, user_ref, state) "
+                    "values (%s::uuid, 'ui', %s::jsonb) "
+                    "on conflict (session_id) do update set user_ref = sessions.user_ref "
+                    "returning session_id::text as sid, state",
+                    [session_id, json.dumps({"history": []})]).fetchone()
+                if not row:
+                    return None
+                sid, raw_state = row
+                state = raw_state or {}
+                state.setdefault("history", [])
+                _apply_context(state, context)
+                c.execute("update sessions set state = %s, updated_at = now() "
+                          "where session_id::text = %s",
+                          [json.dumps(state, default=str), sid])
+    except Exception:
+        return None
     return {
-        "session_id": row["sid"],
+        "session_id": sid,
         "context": state.get("mirror_context") or {},
         "seeded": {k: state.get(k) for k in (
             "selected_sku", "face_shape", "complexion", "frame_size",
@@ -503,6 +521,12 @@ def _missing_fields(state):
     missing = []
     if not state.get("pincode"):
         missing.append(("pincode", "your 6-digit delivery PIN code"))
+    if state.get("basket_from_cart"):
+        if not state.get("deadline_iso") and state.get("max_eta_days") is None \
+                and not state.get("delivery_flexible"):
+            missing.append(("delivery", "when you need delivery by (e.g. 'by "
+                             "Friday', 'tomorrow', or 'anytime')"))
+        return missing
     if not state.get("frame_size"):
         missing.append(("frame_size", "frame size — Narrow, Medium or Wide"))
     if not any(state.get(k) for k in (
@@ -858,7 +882,8 @@ def _option_card(row, pricing, pin, lens_type, rules, state):
             deadline_missed = latest.isoformat() > state["deadline_iso"]
             if deadline_missed:
                 eta_label += " (after your deadline)"
-    total = pricing.get("total_paise")
+    subtotal = pricing.get("subtotal_paise")
+    total = subtotal if subtotal is not None else pricing.get("total_paise")
     return {
         "sku_id": row["sku_id"],
         "title": row["title"],
@@ -878,12 +903,12 @@ def _option_card(row, pricing, pin, lens_type, rules, state):
         "lens_type": lens_type,
         "lens_label": _lens_label(lens_type, rules),
         "lens_paise": lens_line.get("lens_paise", 0),
-        "subtotal_paise": pricing.get("subtotal_paise"),
-        "discount_paise": pricing.get("discount_paise"),
+        "subtotal_paise": subtotal,
+        "discount_paise": None,
         "total_paise": total,
         "final_payable_paise": total,
         "total_label": fmt_inr(total),
-        "applied_offers": pricing.get("applied_offers", []),
+        "applied_offers": [],
         "eta_label": eta_label,
         "eta_max_days": pin["max_days"] if pin else None,
         "eta_latest_date": eta_latest,
@@ -965,7 +990,7 @@ def _search_and_quote(state, trace, limit=3, stock=None):
         p = prices.get(row["sku_id"]) or {}
         if p.get("error"):
             continue
-        if budget is not None and p["total_paise"] > budget:
+        if budget is not None and (p.get("subtotal_paise") or p["total_paise"]) > budget:
             dropped_budget += 1
             continue
         options.append(_option_card(row, p, pin, lens_type, rules, state))
@@ -1021,7 +1046,7 @@ def _relax_card(state, meta, trace=None):
     alts = []
     for dropped, c in pairs:
         p = prices.get(c["sku_id"]) or {}
-        total = p.get("total_paise") or (c["price_paise"] + 49900)
+        total = p.get("subtotal_paise") or p.get("total_paise") or (c["price_paise"] + 49900)
         alts.append({
             "sku_id": c["sku_id"], "title": c["title"],
             "image_url": c.get("image_url"),
@@ -1068,6 +1093,329 @@ def _build_basket(state, picks):
     return basket
 
 
+_CART_RX_LENSES = ("SINGLE_VISION", "BIFOCAL", "PROGRESSIVE")
+_CART_SKU_RE = re.compile(r"\bSKU[-_ ]?([A-Z0-9-]{3,})\b", re.I)
+_CART_TARGET_RE = re.compile(
+    r"\b(?:this|current|selected|wearing|showing|mirror|it|same)\b", re.I)
+_CART_STOP = {
+    "the", "and", "for", "with", "this", "that", "these", "those", "one",
+    "frame", "frames", "pair", "pairs", "glasses", "spectacles", "specs",
+    "add", "put", "save", "stash", "throw", "drop", "move", "into", "to",
+    "my", "our", "bag", "cart", "basket", "please", "also", "too", "want",
+    "like", "would", "could", "can", "get", "buy", "take", "another",
+}
+
+
+def _cart_price_rows(state):
+    lines = cart.items(state)
+    if not lines:
+        return {}
+    rows = db.query(
+        "select sku_id, title, brand, price_paise from catalog "
+        "where sku_id = any(%s)", [[ln["sku_id"] for ln in lines]])
+    return {r["sku_id"]: r for r in rows}
+
+
+def _cart_card(state, note=None):
+    rows = _cart_price_rows(state)
+    prices = {}
+    for ln in cart.items(state):
+        r = rows.get(ln["sku_id"], {})
+        paise = int(r.get("price_paise") or ln.get("frame_paise") or 0)
+        prices[ln["id"]] = {"total_paise": paise * int(ln.get("qty") or 1)}
+    rules = skills.load_rules()
+    labels = {k: v["label"] for k, v in rules["lens_addons"].items()}
+    card = cart.card(state, lens_labels=labels, prices=prices,
+                     pincode=state.get("pincode"))
+    missing = []
+    if not state.get("pincode"):
+        missing.append("pincode")
+    for ln in cart.items(state):
+        if not ln.get("lens_type"):
+            missing.append(f"lens:{ln['id']}")
+        elif str(ln["lens_type"]).startswith(_CART_RX_LENSES) \
+                and not ln.get("rx") and state.get("rx_mode") != "saved_rx":
+            missing.append(f"rx:{ln['id']}")
+    card["missing"] = missing
+    if note:
+        card["question"] = f"{note} {card.get('question', '')}".strip()
+    return card
+
+
+def _cart_target_row(state, slots, message):
+    m = _CART_SKU_RE.search(message or "")
+    if m:
+        row = db.one("select * from catalog where upper(sku_id) = %s",
+                     [f"SKU-{m.group(1).upper()}"])
+        if not row:
+            row = db.one("select * from catalog where upper(sku_id) = %s",
+                         [m.group(1).upper()])
+        if row:
+            return row
+    sku = slots.get("selected_sku") or state.get("selected_sku")
+    low = (message or "").lower()
+    if sku and (_CART_TARGET_RE.search(low) or not _cart_words(low)):
+        row = db.one("select * from catalog where sku_id = %s", [sku])
+        if row:
+            return row
+    words = _cart_words(low)
+    if words:
+        cols = ("title", "brand", "frame_shape", "frame_color")
+        clauses = " and ".join(
+            "(" + " || ' ' || ".join(f"lower(coalesce({c},''))" for c in cols)
+            + ") like %s" for _ in words)
+        rows = db.query(
+            f"select * from catalog where {clauses} order by sku_id limit 5",
+            [f"%{w}%" for w in words])
+        if rows:
+            return rows[0]
+    return None
+
+
+def _cart_words(low):
+    return [w for w in re.findall(r"[a-z0-9]+", low or "")
+            if len(w) >= 3 and w not in _CART_STOP][:5]
+
+
+def _cart_default_lens(state, message):
+    lens = cart.lens_from_text(message or "")
+    if lens:
+        return lens
+    if state.get("other_lens"):
+        return state["other_lens"]
+    has_rx = bool(state.get("rx")) or state.get("rx_mode") in ("new_rx", "saved_rx")
+    if has_rx or state.get("prescription_lens"):
+        base = str(state.get("prescription_lens") or "SINGLE_VISION").upper()
+        if base not in _CART_RX_LENSES:
+            base = "SINGLE_VISION"
+        if state.get("blue_cut") and base == "SINGLE_VISION":
+            return "SINGLE_VISION_BLUE_CUT"
+        return base
+    if state.get("blue_cut"):
+        return "BLUE_CUT"
+    return None
+
+
+def _cart_basket(state):
+    basket = []
+    for ln in cart.items(state):
+        lens = ln.get("lens_type") or "ZERO_POWER"
+        rx = ln.get("rx")
+        basket.append({
+            "sku_id": ln["sku_id"], "title": ln.get("title") or ln["sku_id"],
+            "qty": int(ln.get("qty") or 1),
+            "lens_type": lens,
+            "wearer_id": "PRIMARY",
+            "wearer_label": ln.get("wearer_label") or "you",
+            "frame_paise": int(ln.get("frame_paise") or 0),
+            "rx": rx,
+            "rx_mode": ln.get("rx_mode") or ("new_rx" if rx else None),
+            "prescription_ref": ln.get("prescription_ref"),
+            "line_id": ln.get("id"),
+        })
+    return basket
+
+
+def _cart_checkout_missing(state):
+    missing = []
+    if not state.get("pincode"):
+        missing.append(("pincode", "your 6-digit delivery PIN code"))
+    rules = skills.load_rules()
+    labels = {k: v["label"] for k, v in rules["lens_addons"].items()}
+    for ln in cart.items(state):
+        title = ln.get("title") or ln["sku_id"]
+        if not ln.get("lens_type"):
+            missing.append((f"lens:{ln['id']}",
+                            f"the lens for {title} (zero-power, blue-cut, "
+                            "single vision, bifocal or progressive)"))
+        elif str(ln["lens_type"]).startswith(_CART_RX_LENSES) \
+                and not ln.get("rx") and state.get("rx_mode") != "saved_rx":
+            missing.append((f"rx:{ln['id']}",
+                            f"the prescription for {title} "
+                            f"({labels.get(ln['lens_type'], ln['lens_type'])})"))
+    if not state.get("deadline_iso") and state.get("max_eta_days") is None \
+            and not state.get("delivery_flexible"):
+        missing.append(("delivery", "when you need delivery by (e.g. 'by "
+                        "Friday', 'tomorrow', or 'anytime')"))
+    return missing
+
+
+def _handle_cart(state, plan, slots, trace, message, today):
+    op = plan.cart_op
+    if op == "view":
+        return "cart", _cart_card(state)
+    if op == "clear":
+        state["cart"] = []
+        state["cart_checkout"] = False
+        state["basket_from_cart"] = False
+        state["multi_buy_target"] = None
+        return "cart", _cart_card(state, note="Bag cleared.")
+    if op == "multi_buy":
+        n = max(2, min(int(plan.cart_qty or 2), 10))
+        have = cart.count(state)
+        state["multi_buy_target"] = n
+        state["cart_checkout"] = False
+        card = _cart_card(state)
+        if have:
+            note = (f"Building a bag of {n} frames — {have} already in your bag. "
+                    f"Pick frame {have + 1} of {n} on the Mirror and say 'add this "
+                    "to my bag', or name it.")
+        else:
+            note = (f"Sure — let's build a bag of {n} frames. Pick the first frame "
+                    "on the Mirror and say 'add this to my bag', or tell me its "
+                    "name or SKU.")
+        card["question"] = f"{note} {card.get('question', '')}".strip()
+        return "cart", card
+    if op in ("remove", "set_lens", "apply_rx"):
+        sel = {"all": True} if plan.cart_all else cart.parse_selector(
+            plan.cart_selector or message)
+        targets = cart.resolve(
+            state, sel,
+            context_id=slots.get("selected_sku") or state.get("selected_sku"))
+        if not targets:
+            return "clarify", {
+                "type": "clarify",
+                "question": ("I couldn't match that to an item in your bag. Tell "
+                             "me the item number (1, 2, ...) or its name."),
+            }
+        if op == "remove":
+            ids = {t["id"] for t in targets}
+            state["cart"] = [ln for ln in cart.items(state)
+                             if ln.get("id") not in ids]
+            names = ", ".join(t.get("title") or t["sku_id"] for t in targets)
+            return "cart", _cart_card(state, note=f"Removed {names}.")
+        if op == "set_lens":
+            lens = plan_value = getattr(plan, "cart_lens", None) \
+                or cart.lens_from_text(message or "") \
+                or slots.get("lens_type")
+            if not lens:
+                return "clarify", {
+                    "type": "clarify",
+                    "question": "Which lens should I set? Zero-power, blue-cut, "
+                                "single vision, bifocal or progressive.",
+                }
+            cart.apply_lens(state, lens, selector=sel,
+                            context_id=state.get("selected_sku"))
+            names = ", ".join(t.get("title") or t["sku_id"] for t in targets)
+            return "cart", _cart_card(
+                state, note=f"Set {names} to {str(lens).replace('_', ' ').title()}.")
+        rx = slots.get("rx") or state.get("rx")
+        mode = slots.get("rx_mode") or state.get("rx_mode")
+        for t in targets:
+            if rx:
+                t["rx"] = rx
+                t["rx_mode"] = "new_rx"
+            elif mode == "saved_rx" and state.get("saved_rx"):
+                t["rx"] = state["saved_rx"]
+                t["rx_mode"] = "saved_rx"
+        return "cart", _cart_card(state, note="Applied the prescription.")
+    if op == "add":
+        if plan.cart_qty and int(plan.cart_qty) > 1 and not state.get(
+                "multi_buy_target"):
+            state["multi_buy_target"] = min(int(plan.cart_qty), 10)
+        row = _cart_target_row(state, slots, plan.cart_selector or message)
+        if not row:
+            return "clarify", {
+                "type": "clarify",
+                "question": ("Which frame should I add to your bag? Pick it on "
+                             "the Mirror and say 'add this to my bag', or give "
+                             "me its name or SKU."),
+            }
+        lens = _cart_default_lens(state, message)
+        rx = None
+        rx_mode = None
+        if lens and str(lens).startswith(_CART_RX_LENSES):
+            if state.get("rx"):
+                rx, rx_mode = state["rx"], "new_rx"
+            elif state.get("rx_mode") == "saved_rx" and state.get("saved_rx"):
+                rx, rx_mode = state["saved_rx"], "saved_rx"
+        line = cart.add_item(state, row, lens_type=lens, rx=rx)
+        if rx_mode:
+            line["rx_mode"] = rx_mode
+        n = cart.count(state)
+        target = state.get("multi_buy_target")
+        title = row.get("title") or row["sku_id"]
+        if target and n < int(target):
+            note = (f"Added {title} — {n} of {target} in your bag. Now pick "
+                    f"frame {n + 1} of {target} and say 'add this to my bag'.")
+            card = _cart_card(state, note=note)
+            card["question"] = f"{note} {card.get('question', '')}".strip()
+            return "cart", card
+        if target and n >= int(target):
+            state["multi_buy_target"] = None
+            note = (f"Added {title}. Your bag has all {n} frames — say 'checkout' "
+                    "to place the order, or tell me what to change.")
+            card = _cart_card(state, note=note)
+            card["question"] = f"{note} {card.get('question', '')}".strip()
+            return "cart", card
+        return "cart", _cart_card(state, note=f"Added {title} to your bag.")
+    if op == "checkout":
+        if not cart.items(state):
+            return "cart", _cart_card(state)
+        state["cart_checkout"] = True
+        state["cart"] = state.get("cart")
+        # A lens stated with the other checkout details applies to the first
+        # line still needing one, or to every blank line for "both/all/same".
+        lens_msg = cart.lens_from_text(message or "")
+        if lens_msg:
+            blank = [ln for ln in cart.items(state) if not ln.get("lens_type")]
+            if blank:
+                both = bool(re.search(r"\b(both|all|same|each)\b",
+                                      (message or "").lower()))
+                same_wearer = len({(ln.get("wearer_label") or "you")
+                                   for ln in blank}) == 1
+                for ln in (blank if (both or same_wearer) else blank[:1]):
+                    ln["lens_type"] = lens_msg
+                    if not cart.needs_rx(lens_msg):
+                        ln["rx"] = None
+                        ln["rx_mode"] = None
+                state.pop("pending_cart_line", None)
+        missing = _cart_checkout_missing(state)
+        if missing:
+            state["awaiting"] = "details"
+            state["pending_missing"] = [k for k, _ in missing]
+            first_key, first_label = missing[0]
+            if first_key.startswith("rx:"):
+                line_id = first_key.split(":", 1)[1]
+                state["pending_cart_line"] = line_id
+                line = next((ln for ln in cart.items(state)
+                             if ln.get("id") == line_id), None)
+                title = (line or {}).get("title") or (line or {}).get("sku_id")
+                card = _clarify_card(missing, state,
+                                     intro=f"Before payment I still need")
+                card["question"] = (
+                    f"For {title}, I need {first_label}. Share your prescription "
+                    "(right and left SPH/CYL/AXIS, or just 'zero power').")
+                card["ask"] = "rx"
+                card["failing_field"] = "rx"
+                return "clarify", card
+            if first_key.startswith("lens:"):
+                line_id = first_key.split(":", 1)[1]
+                state["pending_cart_line"] = line_id
+                line = next((ln for ln in cart.items(state)
+                             if ln.get("id") == line_id), None)
+                title = (line or {}).get("title") or (line or {}).get("sku_id")
+                card = _clarify_card(missing, state,
+                                     intro="Before payment I still need")
+                card["question"] = (
+                    f"For {title}, which lens should I add? Zero-power, "
+                    "blue-cut, single vision, bifocal or progressive.")
+                card["ask"] = "lens"
+                card["failing_field"] = "lens"
+                return "clarify", card
+            state["pending_missing"] = [k for k, _ in missing]
+            return "clarify", _clarify_card(missing, state,
+                                            intro="Before payment I still need")
+        state["basket"] = _cart_basket(state)
+        state["basket_from_cart"] = True
+        state["awaiting"] = "confirm"
+        state["pending_missing"] = []
+        state.pop("pending_cart_line", None)
+        card = _confirm_card(state, trace, state.get("payment_status"))
+        return card.get("type") or "confirm", card
+    return "cart", _cart_card(state)
+
+
 def _rx_gate(state, basket, trace):
     rules = skills.load_rules()
     verdicts = []
@@ -1077,7 +1425,7 @@ def _rx_gate(state, basket, trace):
     for line in basket:
         wearer = next((w for w in state.get("wearers", [])
                        if w["id"] == line["wearer_id"]), None)
-        rx = _rx_for(state, wearer)
+        rx = line.get("rx") if line.get("rx") is not None else _rx_for(state, wearer)
         v = skills.check_rx_compatibility(
             rows.get(line["sku_id"], {}), rx, line["lens_type"], trace,
             label=line["wearer_id"])
@@ -1104,6 +1452,10 @@ def _escalation_card(verdict, verdicts):
         "power_above_catalog_range": "power is above the range we can auto-fulfil",
         "pd_missing": "PD is missing",
         "axis_missing": "CYL is written but AXIS is missing",
+        "od_axis_missing": "CYL is written but AXIS is missing for one eye",
+        "os_axis_missing": "CYL is written but AXIS is missing for one eye",
+        "od_sph_missing": "SPH is missing for one eye",
+        "os_sph_missing": "SPH is missing for one eye",
     }
     why = "; ".join(human.get(i, i.replace("_", " ")) for i in issues)
     return {
@@ -1156,7 +1508,8 @@ def _commit(state, trace, *, payment_status, use_gold, idempotency_key=None):
     for b in basket:
         wearer = next((w for w in state.get("wearers", [])
                        if w["id"] == b["wearer_id"]), None)
-        is_rx = (state.get("rx_mode") == "saved_rx"
+        is_rx = (b.get("rx") is not None
+                 or state.get("rx_mode") == "saved_rx"
                  or (wearer and wearer.get("rx_mode") == "saved_rx")
                  or b["lens_type"] not in ("ZERO_POWER", "BLUE_CUT", "ANTI_GLARE",
                                            "PHOTOCHROMIC"))
@@ -1164,7 +1517,11 @@ def _commit(state, trace, *, payment_status, use_gold, idempotency_key=None):
                 "lens_type": b["lens_type"], "wearer_id": b["wearer_id"],
                 "rx_verified": bool(is_rx)}
         if is_rx:
-            item["prescription_ref"] = state.get("saved_rx_id") or "RX_ON_FILE"
+            item["prescription_ref"] = (
+                b.get("prescription_ref")
+                or (state.get("saved_rx_id") if b.get("rx") is None
+                    and state.get("rx_mode") == "saved_rx" else None)
+                or "RX_ON_FILE")
         items.append(item)
     pre_missing = _missing_fields(state)
     if pre_missing:
@@ -1303,6 +1660,12 @@ def _commit_response(state, res, pricing, eta, payment_status, use_gold,
         state["last_order"] = {"cart_id": res["cart_id"],
                                "total_paise": res["total_paise"],
                                "card": dict(card)}
+        if state.get("basket_from_cart"):
+            state["cart"] = []
+            state["cart_checkout"] = False
+            state["basket_from_cart"] = False
+            state["multi_buy_target"] = None
+            state.pop("pending_cart_line", None)
         return {"type": "order", "card": card, "guard": {"verdict": "PASS"}}
     reason = res.get("reason")
     if reason == "OUT_OF_STOCK":
@@ -1425,6 +1788,37 @@ def _gold_advice(state, trace):
                f"Gold costs {fmt_inr(with_gold['total_paise'] - no_gold['total_paise'])} "
                "more on this basket — continue without Gold.")),
     }
+
+
+_EDIT_FIELD_LABELS = (
+    ("pincode", "PIN"), ("deadline_iso", "delivery"),
+    ("delivery_flexible", "delivery"), ("max_eta_days", "delivery"),
+    ("rx", "prescription"), ("rx_mode", "prescription"),
+    ("prescription_lens", "lens"), ("other_lens", "lens"),
+    ("blue_cut", "lens"), ("zero_power", "lens"),
+    ("budget_paise", "budget"), ("budget_any", "budget"),
+    ("qty", "quantity"), ("payment_status", "payment"),
+)
+
+
+def _describe_confirm_edit(state, edited):
+    labels = []
+    for key, label in _EDIT_FIELD_LABELS:
+        if key in edited and label not in labels:
+            labels.append(label)
+    what = " and ".join(labels) if labels else "your order"
+    return f"I updated the {what} and kept everything else in the order."
+
+
+def _edit_rollback(state, snapshot, trace, reason):
+    state.clear()
+    state.update(copy.deepcopy(snapshot))
+    card = _confirm_card(state, trace, state.get("payment_status"))
+    if card.get("type") == "confirm":
+        card["edit_note"] = reason
+        card["rolled_back"] = True
+        card["question"] = reason + " " + (card.get("question") or "")
+    return card
 
 
 def _confirm_card(state, trace, payment_status):
@@ -1608,10 +2002,17 @@ def _semantic_filters(state):
                 or filters.get("explicit_avoids"))
 
 
-def _explore_options(state, trace, stock, limit=8, message="", appearance=None):
+_DIFFERENT_RE = re.compile(
+    r"\b(different|another|other|something\s+else|more\s+(?:options?|frames?|like\s+(?:this|these))|"
+    r"next\s+(?:ones?|options?|frames?))\b", re.I)
+
+
+def _explore_options(state, trace, stock, limit=8, message="", appearance=None,
+                     exclude=None):
     rules = skills.load_rules()
     filters = state.get("search_filters") or {}
     semantic = _semantic_filters(state)
+    excl = set(exclude or ())
     if semantic:
         cands = skills.semantic_search(
             filters, trace, stock=stock, limit=max(limit * 3, 36),
@@ -1619,6 +2020,8 @@ def _explore_options(state, trace, stock, limit=8, message="", appearance=None):
             message=message or "", selected_sku=state.get("selected_sku"))
         if not cands:
             return [], rules
+        if excl and [c for c in cands if c["sku_id"] not in excl]:
+            cands = [c for c in cands if c["sku_id"] not in excl]
     else:
         search = _search_of(state)
         search["exclude_sunglasses"] = not state.get("wants_sunglasses", False)
@@ -1626,6 +2029,8 @@ def _explore_options(state, trace, stock, limit=8, message="", appearance=None):
         if not cands:
             return [], rules
         cands = _personal_rank(cands, state)
+        if excl and [c for c in cands if c["sku_id"] not in excl]:
+            cands = [c for c in cands if c["sku_id"] not in excl]
     lens_type = _lens_for(state)
     prices = skills.price_candidates(cands[:24], lens_type, 1,
                                      state.get("has_active_gold", False), trace)
@@ -1636,7 +2041,7 @@ def _explore_options(state, trace, stock, limit=8, message="", appearance=None):
         p = prices.get(row["sku_id"]) or {}
         if p.get("error"):
             continue
-        if budget is not None and p["total_paise"] > budget:
+        if budget is not None and (p.get("subtotal_paise") or p["total_paise"]) > budget:
             continue
         card = _option_card(row, p, pin, lens_type, rules, state)
         if row.get("explanation"):
@@ -1666,8 +2071,19 @@ def _explore_semantics(state):
 
 
 def _explore_card(state, trace, stock, message=None, reply_summary=None):
+    exclude = None
+    if message and _DIFFERENT_RE.search(message):
+        prev = {o.get("sku_id") for o in (state.get("last_options") or [])
+                if o.get("sku_id")}
+        exclude = prev | set(state.get("explore_exclude") or ())
+        if not exclude:
+            exclude = None
     options, _rules = _explore_options(state, trace, stock, limit=10,
-                                       message=message or "")
+                                       message=message or "", exclude=exclude)
+    if exclude is not None:
+        state["explore_exclude"] = sorted(exclude | {o["sku_id"] for o in options})
+    else:
+        state.pop("explore_exclude", None)
     state["last_options"] = options
     state["awaiting"] = None
     state["pending_missing"] = []
@@ -1918,15 +2334,13 @@ def chat_turn(message, session_id=None, customer_id=None, *, allow_llm=True,
         state.setdefault("history", []).append(
             {"user": message[:400], "type": reply_type, "at": today.isoformat()})
         try:
-            ops = [("update sessions set state = %s, updated_at = now() "
-                    "where session_id::text = %s",
-                    [json.dumps(state, default=str), sid], False)]
-            if trace.rows:
-                ops.append((skills.TRACE_INSERT, trace.rows, True))
-            db.pipeline(ops)
+            _persist(sid, state, trace.rows)
             trace.rows = []
         except Exception:
-            _persist(sid, state)
+            try:
+                _persist(sid, state)
+            except Exception:
+                pass
             trace.flush()
         active_constraints = _active_constraints(state)
         out = {"session_id": sid, "type": reply_type, "card": card,
@@ -2058,6 +2472,9 @@ def chat_turn(message, session_id=None, customer_id=None, *, allow_llm=True,
     plan = models.compile_plan(message, slots, state, today=today,
                                llm_turn=llm_turn)
     plan_holder["plan"] = plan
+    pre_confirm_snapshot = (
+        copy.deepcopy(state)
+        if state.get("awaiting") == "confirm" and state.get("basket") else None)
     state = models.reduce_state(state, plan)
     if slots.get("selected_sku") and not slots.get("use_context_sku"):
         state["selected_sku_source"] = "chat"
@@ -2266,8 +2683,15 @@ def chat_turn(message, session_id=None, customer_id=None, *, allow_llm=True,
 
     # 4. Merge durable slots into session state (edits override old values)
     # (PIN serviceability is checked right after the merge, below.)
+    confirm_edit = bool(
+        pre_confirm_snapshot is not None and param_changed
+        and not slots.get("affirmative") and not slots.get("selected_sku")
+        and not slots.get("selection_ordinal")
+        and plan.act in ("ORDER", "CONFIRM")
+        and not slots.get("shapes") and not slots.get("colors")
+        and not slots.get("dna_delta"))
     if not slots.get("affirmative") and not slots.get("selected_sku") \
-            and not slots.get("selection_ordinal"):
+            and not slots.get("selection_ordinal") and not confirm_edit:
         if param_changed and (state.get("basket") or state.get("awaiting") in
                               ("confirm", "options")):
             state["basket"] = []
@@ -2370,6 +2794,98 @@ def chat_turn(message, session_id=None, customer_id=None, *, allow_llm=True,
             explicit.add(key)
     state["explicit_fields"] = sorted(explicit)
 
+    # 3b. Shopping bag: typed cart ops over sessions.state["cart"]. Checkout
+    # hands the bag off to the regular confirm/commit flow with per-line lens
+    # and prescription, then clears the bag once the order commits.
+    if state.get("pending_cart_line"):
+        line = next((ln for ln in cart.items(state)
+                     if ln.get("id") == state["pending_cart_line"]), None)
+        if line is not None and slots.get("rx"):
+            rxv = state.get("rx")
+            if rxv is None and state.get("rx_mode") == "saved_rx":
+                rxv = state.get("saved_rx")
+            if rxv is not None:
+                line["rx"] = rxv
+                line["rx_mode"] = ("saved_rx"
+                                   if state.get("rx_mode") == "saved_rx"
+                                   else "new_rx")
+            state.pop("pending_cart_line", None)
+        elif line is not None and not plan.cart_op:
+            lens = cart.lens_from_text(message) or slots.get("lens_type")
+            if lens:
+                line["lens_type"] = lens
+                if re.search(r"\b(both|all|same|each)\b", (message or "").lower()):
+                    for other in cart.items(state):
+                        if other is not line and not other.get("lens_type"):
+                            other["lens_type"] = lens
+                state.pop("pending_cart_line", None)
+    if plan.act == "CART" or (
+            state.get("cart_checkout") and not plan.cart_op
+            and state.get("awaiting") == "details"):
+        if not plan.cart_op:
+            plan.cart_op = "checkout"
+        kind, card = _handle_cart(state, plan, slots, trace, message, today)
+        return finish(kind, card)
+
+    # 4-edit. Confirm-stage field edit with atomic rollback: apply only the
+    # edited field, reprice the same basket, and restore the whole snapshot if
+    # the new value is invalid/unserviceable so the order is never half-edited.
+    if confirm_edit and pre_confirm_snapshot is not None:
+        edited = [k for k in _PARAM_KEYS if slots.get(k)]
+        rollback = None
+        if "pincode" in edited and state.get("pincode") \
+                and not _pin_ok(state.get("pincode")):
+            rollback = (f"PIN {state.get('pincode')} isn't serviceable, so I kept "
+                        f"your earlier PIN {pre_confirm_snapshot.get('pincode')}.")
+        if rollback is None and any(
+                k in edited for k in ("rx", "rx_mode", "prescription_lens",
+                                      "other_lens", "zero_power")):
+            issues = _rx_format_issues(state)
+            if issues or (state.get("rx_mode") in ("new_rx", "PRESCRIPTION")
+                          and not state.get("rx")):
+                detail = str(issues[0][1]) if issues else \
+                    "the full prescription is needed"
+                rollback = ("That prescription or lens couldn't be applied ("
+                            + detail + "), so I kept your earlier "
+                            "prescription and lens.")
+        if rollback is None and state.get("deadline_iso") \
+                and state.get("max_eta_days") is not None:
+            pin_row = skills.get_pin(state.get("pincode")) \
+                if state.get("pincode") else None
+            min_days = int((pin_row or {}).get("min_days") or 0)
+            if min_days and int(state["max_eta_days"]) < min_days:
+                label = state.get("deadline_label") or state.get("deadline_iso")
+                rollback = (f"{label} can't be met at PIN {state.get('pincode')} "
+                            f"(minimum delivery is {min_days} days), so I kept "
+                            "the earlier delivery.")
+        if rollback is None and state.get("pincode"):
+            stock = _stock_snapshot(state["pincode"])
+            state["_stock_pincode"] = state["pincode"]
+        if rollback:
+            card = _edit_rollback(state, pre_confirm_snapshot, trace, rollback)
+            return finish(card["type"], card)
+        opts = {o["sku_id"]: o for o in (state.get("last_options") or [])}
+        rebuilt = []
+        for b in state.get("basket") or []:
+            wearer = next((w for w in state.get("wearers", [])
+                           if w["id"] == b.get("wearer_id")), None)
+            o = dict(opts.get(b["sku_id"]) or {
+                "sku_id": b["sku_id"], "title": b.get("title") or b["sku_id"],
+                "frame_paise": b.get("frame_paise") or 0,
+                "lens_type": b.get("lens_type") or "ZERO_POWER"})
+            o["lens_type"] = _lens_for(state, wearer) if wearer \
+                else _lens_for(state)
+            rebuilt.append((o, wearer))
+        if rebuilt:
+            state["basket"] = _build_basket(state, rebuilt)
+        state["awaiting"] = "confirm"
+        card = _confirm_card(state, trace, state.get("payment_status"))
+        if card.get("type") == "confirm":
+            note = _describe_confirm_edit(state, edited)
+            card["edit_note"] = note
+            card["question"] = "Updated — " + note + " " + (card.get("question") or "")
+        return finish(card["type"], card)
+
     # The worn / selected frame already carries its frame type (rim style), so
     # never ask the user for it again while ordering that product.
     if state.get("selected_sku") and not state.get("frame_type") \
@@ -2447,6 +2963,23 @@ def chat_turn(message, session_id=None, customer_id=None, *, allow_llm=True,
                          "pick a different lens option."),
         })
     fmt_ok = not any(k == "prescription_format" for k, _ in rx_issues)
+    if not fmt_ok and state.get("rx"):
+        pseudo = {"sku_id": "RX_CHECK",
+                  "frame_type": (state.get("frame_type")
+                                 or state.get("_product_frame_type") or ""),
+                  "frame_shape": (state.get("shapes") or [""])[0],
+                  "frame_material": state.get("material") or ""}
+        v = skills.check_rx_compatibility(
+            pseudo, state["rx"], _lens_for(state), trace, label="PRIMARY")
+        if v["status"] == "HARD_FAIL" and (
+                "power_above_catalog_range" in v["issues"]
+                or "rimless_high_power" in v["issues"]):
+            card = _escalation_card(
+                v, [{"sku_id": None, "wearer_id": "PRIMARY", **v}])
+            return finish("optician_escalation", card,
+                          extra={"guard": {"verdict": "VETO_RX_ESCALATE",
+                                           "issues": v["issues"]},
+                                 "rx_verdict": v})
     if not fmt_ok and (slots.get("rx_mode") or slots.get("rx")):
         state["awaiting"] = "details"
         state["pending_missing"] = [k for k, _ in rx_issues]
@@ -2684,6 +3217,14 @@ def chat_turn(message, session_id=None, customer_id=None, *, allow_llm=True,
             "missing": ["greeting"], "locked": {}})
     missing = _missing_fields(state)
     # The missing-info gate only fires while the user is ordering (ORDER);
+    if (plan.act == "CHITCHAT" and slots.get("affirmative")
+            and not state.get("awaiting") and not state.get("pending_sku")
+            and not state.get("last_options") and not state.get("basket")):
+        return finish("clarify", {
+            "type": "clarify",
+            "question": ("There's nothing to confirm yet. Tell me which frame "
+                         "you'd like to order or what you'd like to shop for."),
+            "missing": [], "locked": {}})
     # any browse/ambiguous turn falls back to an explore card instead.
     if missing and plan.act not in ("ORDER", "CHECK_FACT") \
             and not state.get("basket") and not state.get("pending_missing"):
