@@ -595,18 +595,22 @@ def parse(query: str, brands=None, today=None) -> dict:
             q = q[:m.start()] + " " + q[m.end():]
             break
 
-    if re.search(r"\bextra[\s-]+(?:wide|large|big)\b", q):
-        slots["frame_size"] = "Extra Wide"
-    elif re.search(r"\b(long|large|big|broad)\b", q):
-        slots["frame_size"] = "Wide"
-    elif re.search(r"\bextra[\s-]+narrow\b", q):
-        slots["frame_size"] = "Extra Narrow"
-    elif re.search(r"\bwide\b", q):
-        slots["frame_size"] = "Wide"
-    elif re.search(r"\bmedium\b", q):
-        slots["frame_size"] = "Medium"
-    elif re.search(r"\bnarrow\b", q):
-        slots["frame_size"] = "Narrow"
+    negated_values = {}
+    size_match = re.search(
+        r"\bextra[\s-]+(?:wide|large|big)\b|\bextra[\s-]+narrow\b|"
+        r"\b(long|large|big|broad|wide|medium|narrow)\b", q, re.I)
+    if size_match:
+        word = size_match.group(0).lower()
+        if "extra" in word and "narrow" in word:
+            size_canon = "Extra Narrow"
+        elif "extra" in word or word in ("long", "large", "big", "broad"):
+            size_canon = "Extra Wide" if "extra" in word else "Wide"
+        else:
+            size_canon = word.title()
+        if _negated_at(q, size_match.start()):
+            negated_values["frame_size"] = [size_canon]
+        else:
+            slots["frame_size"] = size_canon
     if re.search(r"\b(usual|my|saved)\s+size\b", q):
         slots["usual_size"] = True
 
@@ -626,7 +630,6 @@ def parse(query: str, brands=None, today=None) -> dict:
     if colors:
         slots["colors"] = colors
         slots["frame_color"] = colors[0].lower() if len(colors) == 1 else None
-    negated_values = {}
     if neg_shapes:
         negated_values["frame_shape"] = [s.lower() for s in neg_shapes]
     if neg_colors:
@@ -638,22 +641,34 @@ def parse(query: str, brands=None, today=None) -> dict:
         slots["filter_removals"] = removals
 
     for pat, canon in MATERIAL_PATTERNS:
-        if re.search(rf"(?:\b|^)(?:{pat})(?:\b|$)", q, re.I):
-            slots["material"] = canon
+        mm = re.search(rf"(?:\b|^)(?:{pat})(?:\b|$)", q, re.I)
+        if mm:
+            if _negated_at(q, mm.start()):
+                negated_values["frame_material"] = [canon.lower()]
+            else:
+                slots["material"] = canon
             break
-    if not slots.get("material"):
+    if not slots.get("material") and "frame_material" not in negated_values:
         for hit in _fuzzy_slot_terms(q, "materials"):
-            slots["material"] = hit
+            pos = q.find(hit.split("-")[0][:4]) if hit else -1
+            if pos >= 0 and _negated_at(q, pos):
+                negated_values["frame_material"] = [hit.lower()]
+            else:
+                slots["material"] = hit
             break
     if LIGHTWEIGHT_RE.search(q):
         slots["lightweight"] = True
 
-    if re.search(r"\brimless\b", q):
-        slots["frame_type"] = "Rimless"
-    elif re.search(r"\bhalf[\s-]+rim\w*\b", q):
-        slots["frame_type"] = "Half Rim"
-    elif re.search(r"\bfull[\s-]+rim\w*\b", q):
-        slots["frame_type"] = "Full Rim"
+    rim_match = re.search(
+        r"\brimless\b|\bhalf[\s-]+rim\w*\b|\bfull[\s-]+rim\w*\b", q, re.I)
+    if rim_match:
+        rim_word = rim_match.group(0).lower()
+        rim_canon = ("Rimless" if rim_word == "rimless" else
+                     "Half Rim" if rim_word.startswith("half") else "Full Rim")
+        if _negated_at(q, rim_match.start()):
+            negated_values["frame_type"] = [rim_canon.lower()]
+        else:
+            slots["frame_type"] = rim_canon
     elif not slots.get("frame_type"):
         try:
             import app.style_graph as sg
@@ -662,6 +677,8 @@ def parse(query: str, brands=None, today=None) -> dict:
                 break
         except Exception:
             pass
+    if negated_values:
+        slots["negated_values"] = negated_values
 
     if re.search(r"blue[\s-]?cut|blue\s*light|blu\s*cut|\bblue\s+lens", q):
         slots["blue_cut"] = True
@@ -739,14 +756,17 @@ def parse(query: str, brands=None, today=None) -> dict:
     if GREETING_RE.match(q):
         slots["greeting"] = True
 
-    if re.search(r"\b(office|kaam|work)\b", q):
-        slots["use_case"] = "office"
-    elif re.search(r"\bparty\b", q):
-        slots["use_case"] = "party"
-    elif re.search(r"\bsports?|gym|running\b", q):
-        slots["use_case"] = "sports"
-    elif re.search(r"\breading\b", q):
-        slots["use_case"] = "reading"
+    if not re.search(
+            r"\b(remove|drop|delete|clear|forget|ignore|take\s+off|stop|"
+            r"no\s+more)\b", q):
+        if re.search(r"\b(office|kaam|work)\b", q):
+            slots["use_case"] = "office"
+        elif re.search(r"\bparty\b", q):
+            slots["use_case"] = "party"
+        elif re.search(r"\bsports?|gym|running\b", q):
+            slots["use_case"] = "sports"
+        elif re.search(r"\breading\b", q):
+            slots["use_case"] = "reading"
 
     if re.search(r"gold.*worth|worth\s+it.*gold|is\s+gold\s+worth", q):
         slots["gold_question"] = True
@@ -826,6 +846,17 @@ def needs_llm(slots: dict) -> bool:
     if slots.get("offers_question") or slots.get("greeting"):
         return False
     q = (slots.get("query") or "").lower()
+    if re.match(
+            r"^(?:please\s+)?(?:show(?:\s+me)?\s+|give\s+me\s+|find\s+|i\s+want\s+)?"
+            r"(?:something\s+(?:different|else|new)|another(?:\s+one)?|"
+            r"other\s+(?:options?|frames?|ones?)|more\s+(?:options?|frames?|"
+            r"like\s+(?:this|these))|next\s+(?:ones?|options?|frames?)|show\s+more)"
+            r"(?:\s+please)?\s*$", q):
+        return False
+    if slots.get("deadline_iso") and not any(
+            slots.get(k) for k in ("product_mentioned", "frame_shape", "frame_color",
+                                   "frame_shape_shape", "frame_material", "style_terms")):
+        return False
     action_turn = any(slots.get(k) for k in (
         "selection_ordinal", "selected_sku", "use_context_sku", "affirmative",
         "payment_status", "edit", "defer_wearer", "add_wearer", "dna_delta"))

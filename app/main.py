@@ -1,7 +1,9 @@
 """SureCart API — multi-turn agent, legacy single-shot skills, traces, UI."""
 import gzip
 import json
+import os
 import queue
+import re
 import threading
 import time
 from collections import deque
@@ -350,11 +352,14 @@ def _rate_limited_response(request: Request, message: str):
     except Exception:
         pass
     try:
+        req_meta = {"path": request.url.path}
+        if os.environ.get("EVAL_SCOPE") == "1":
+            req_meta["eval"] = True
         db.execute(
             "insert into trace_logs (session_id, step, tool, request, response, ms, "
             "tokens, cost_paise, guard_verdict, llm_calls, rate_limited) "
             "values (%s, %s, %s, %s, %s, 0, 0, 0, %s, 0, true)",
-            [trace_sid, "0", "rate_limit", json.dumps({"path": request.url.path}),
+            [trace_sid, "0", "rate_limit", json.dumps(req_meta),
              json.dumps({"rate_limited": True}), "RATE_LIMITED"])
     except Exception:
         pass
@@ -435,6 +440,24 @@ async def voice_ws(websocket: WebSocket, session_id: str | None = None):
     await voice.handle_websocket(websocket, session_id=session_id)
 
 
+def _reply_lead_text(res: dict) -> str:
+    card = res.get("card") if isinstance(res, dict) else None
+    if isinstance(card, dict):
+        lead = card.get("question") or card.get("summary")
+        if isinstance(lead, str) and lead:
+            return lead
+    msg = res.get("message") if isinstance(res, dict) else ""
+    return msg if isinstance(msg, str) else ""
+
+
+def _stream_chunks(text: str):
+    parts = re.findall(r"\S+\s*", text or "")
+    for i in range(0, len(parts), 3):
+        chunk = "".join(parts[i:i + 3])
+        if chunk:
+            yield chunk
+
+
 @app.post("/chat/stream")
 def chat_stream(body: ChatIn, request: Request):
     if not _eval_bypass(request) and cfg.RATE_LIMIT_ENABLED:
@@ -479,6 +502,8 @@ def chat_stream(body: ChatIn, request: Request):
                 "t": int(time.time() * 1000)}) + "\n\n"
         if "res" in holder:
             res = holder["res"]
+            for chunk in _stream_chunks(_reply_lead_text(res)):
+                yield "data: " + json.dumps({"type": "text", "delta": chunk}) + "\n\n"
             card_event = {"type": "card", "payload": res,
                           "active_constraints": res.get("active_constraints", []),
                           "suggested_sku_id": res.get("suggested_sku_id")}
@@ -510,12 +535,12 @@ def traces(session_id: str):
 
 
 @app.post("/eval/reset")
-def eval_reset(request: Request):
+def eval_reset(request: Request, reseed: int = 1):
     if not _eval_bypass(request):
         raise HTTPException(status_code=403, detail="eval header required")
     from db import seed
     with db.pool().connection() as conn:
-        seed.reset_eval_state(conn)
+        seed.reset_eval_state(conn, reseed=bool(reseed))
     llm.reset_breaker()
     return {"status": "reset"}
 

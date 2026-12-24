@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useSession } from "../session/SessionState";
+import { useChat } from "../chat/useChat";
+import { FacetChipBar } from "../chat/ChatRail";
 import { FilesetResolver, FaceLandmarker } from "@mediapipe/tasks-vision";
 import { loadCatalog, type CatalogItem } from "./catalog";
 import { analyseAppearance } from "./appearance";
@@ -343,6 +345,7 @@ export default function App() {
     tuning,
     setTuning,
   } = useSession();
+  const { send: sendFacetTurn, busy: facetBusy } = useChat();
   const [panel, setPanel] = useState<Panel>("none");
   const [modelState, setModelState] = useState<"loading" | "ready" | "failed">("loading");
   const [cameraOff, setCameraOff] = useState<string | null>(null);
@@ -1234,6 +1237,14 @@ export default function App() {
               </span>
             )}
           </div>
+
+          <FacetChipBar
+            constraints={activeConstraints}
+            onRemove={(text) => {
+              void sendFacetTurn(text);
+            }}
+            busy={facetBusy}
+          />
 
           <div id="lm-picks-toolbar" className="picks-toolbar" />
 

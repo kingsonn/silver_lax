@@ -56,12 +56,14 @@ class TurnPlan(BaseModel):
     scope_op: ScopeOp = "NONE"
     fact_target: Optional[FactTarget] = None
     search_patch: dict[str, Any] = Field(default_factory=dict)
+    facet_ops: dict[str, Any] = Field(default_factory=dict)
     user_patch: dict[str, Any] = Field(default_factory=dict)
     explicit_keeps: list[str] = Field(default_factory=list)
     remove_filters: list[str] = Field(default_factory=list)
     remove_values: dict[str, list[str]] = Field(default_factory=dict)
     occasion_nodes: list[str] = Field(default_factory=list)
     vibe_nodes: list[str] = Field(default_factory=list)
+    archetype_nodes: list[str] = Field(default_factory=list)
     functional_nodes: list[str] = Field(default_factory=list)
     explicit_avoids: list[str] = Field(default_factory=list)
     frame_shape: list[str] = Field(default_factory=list)
@@ -100,6 +102,178 @@ _FILTER_TO_LEGACY = {
     "frame_type": "frame_type",
     "gender": "gender",
 }
+
+# Typed facet schema. AND across facets, OR inside one facet. The legacy
+# flat filter keys stay in sync for readers that predate the facet store.
+FACET_FIELDS = ("colors", "shapes", "rims", "materials", "sizes", "genders",
+                "occasions", "vibes", "archetypes", "avoids")
+_FACET_LEGACY = {
+    "colors": "frame_color",
+    "shapes": "frame_shape",
+    "rims": "frame_type",
+    "materials": "frame_material",
+    "sizes": "frame_size",
+    "genders": "gender",
+    "avoids": "explicit_avoids",
+}
+_FACET_ONTOLOGY = {
+    "occasions": "occasion_nodes",
+    "vibes": "vibe_nodes",
+    "archetypes": "archetype_nodes",
+}
+_FACET_SINGLE_LEGACY = {"rims", "materials", "sizes", "genders"}
+_FACET_LEGACY_TO_FACET = {v: k for k, v in _FACET_LEGACY.items()}
+_FACET_ONTOLOGY_TO_FACET = {v: k for k, v in _FACET_ONTOLOGY.items()}
+
+
+def _facet_values(raw: Any) -> list[str]:
+    if raw in (None, "", False):
+        return []
+    seq = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    out: list[str] = []
+    for v in seq:
+        s = str(v).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def empty_facets() -> dict[str, list[str]]:
+    return {f: [] for f in FACET_FIELDS}
+
+
+def facets_from_filters(filters: Optional[dict]) -> dict[str, list[str]]:
+    """Typed facet view of search_filters (legacy keys and `facets` merged)."""
+    filters = filters or {}
+    stored = filters.get("facets") if isinstance(filters.get("facets"), dict) else {}
+    ont = filters.get("ontology") if isinstance(filters.get("ontology"), dict) else {}
+    out = empty_facets()
+    for f in FACET_FIELDS:
+        if f in _FACET_LEGACY:
+            raw = filters.get(_FACET_LEGACY[f])
+        else:
+            raw = ont.get(_FACET_ONTOLOGY[f])
+        out[f] = _facet_values(raw) or _facet_values(stored.get(f))
+    return out
+
+
+def sync_facets(filters: dict, facets: dict[str, list[str]]) -> dict:
+    """Mirror the canonical facet dict into the legacy keys readers use."""
+    ont = dict(filters.get("ontology") or {})
+    for f in FACET_FIELDS:
+        vals = _facet_values(facets.get(f))
+        if f in _FACET_LEGACY:
+            key = _FACET_LEGACY[f]
+            if not vals:
+                filters.pop(key, None)
+            elif f in _FACET_SINGLE_LEGACY:
+                filters[key] = vals[0]
+            else:
+                filters[key] = vals
+            continue
+        key = _FACET_ONTOLOGY[f]
+        if vals:
+            ont[key] = vals
+        else:
+            ont.pop(key, None)
+    if ont:
+        filters["ontology"] = ont
+    else:
+        filters.pop("ontology", None)
+    stored = {f: list(facets[f]) for f in FACET_FIELDS if facets.get(f)}
+    if stored:
+        filters["facets"] = stored
+    else:
+        filters.pop("facets", None)
+    return filters
+
+
+def build_facet_ops(patch: Optional[dict], remove_filters, remove_values,
+                    explicit_keeps, scope_op: str, message: str = "",
+                    prev_filters: Optional[dict] = None) -> dict:
+    """Per-field facet delta for one turn: set / add / remove / clear."""
+    patch = patch or {}
+    ops: dict[str, Any] = {}
+    sets: dict[str, list[str]] = {}
+    for k, v in patch.items():
+        if k in _FACET_LEGACY_TO_FACET:
+            vals = _facet_values(v)
+            if vals:
+                sets[_FACET_LEGACY_TO_FACET[k]] = vals
+        elif k == "ontology" and isinstance(v, dict):
+            for ok, ov in v.items():
+                facet = _FACET_ONTOLOGY_TO_FACET.get(ok)
+                vals = _facet_values(ov)
+                if facet and vals:
+                    sets[facet] = vals
+    if sets:
+        additive = bool(re.search(r"\b(also|as\s+well|too|plus|and\s+also|add)\b",
+                                  message or "", re.I))
+        prev = facets_from_filters(prev_filters)
+        if additive and scope_op != "REPLACE_SEARCH":
+            added = {f: v for f, v in sets.items() if prev.get(f)}
+            rest = {f: v for f, v in sets.items() if f not in added}
+            if added:
+                ops["add"] = added
+            if rest:
+                ops["set"] = rest
+        else:
+            ops["set"] = sets
+    clear_fields: list[str] = []
+    remove: dict[str, list[str]] = {}
+    for k, vals in (remove_values or {}).items():
+        facet = _FACET_LEGACY_TO_FACET.get(k) or _FACET_ONTOLOGY_TO_FACET.get(k)
+        vals = _facet_values(vals)
+        if facet and vals:
+            remove.setdefault(facet, []).extend(vals)
+    for fn in remove_filters or []:
+        if fn == "ontology":
+            onto_targets = [f for f in ("occasions", "vibes", "archetypes")
+                            if f in remove]
+            clear_fields.extend(onto_targets or ("occasions", "vibes", "archetypes"))
+        elif fn in _FACET_LEGACY_TO_FACET:
+            clear_fields.append(_FACET_LEGACY_TO_FACET[fn])
+    if clear_fields:
+        ops["clear"] = list(dict.fromkeys(clear_fields))
+    if remove:
+        ops["remove"] = remove
+    if scope_op == "REPLACE_SEARCH":
+        keep: list[str] = []
+        for k in explicit_keeps or []:
+            if k == "ontology":
+                keep.extend(("occasions", "vibes", "archetypes"))
+            elif k in _FACET_LEGACY_TO_FACET:
+                keep.append(_FACET_LEGACY_TO_FACET[k])
+        ops["clear_others"] = True
+        ops["keep"] = list(dict.fromkeys(keep))
+    return ops
+
+
+def _apply_facet_ops(facets: dict[str, list[str]], ops: dict) -> dict[str, list[str]]:
+    out = {f: list(facets.get(f) or []) for f in FACET_FIELDS}
+    if ops.get("clear_others"):
+        keep = set(ops.get("keep") or [])
+        for f in FACET_FIELDS:
+            if f not in keep:
+                out[f] = []
+    for f in ops.get("clear") or []:
+        if f in out:
+            out[f] = []
+    for f, vals in (ops.get("remove") or {}).items():
+        if f in out:
+            want = {str(v).strip().lower() for v in vals or []}
+            out[f] = [x for x in out[f] if str(x).strip().lower() not in want]
+    for f, vals in (ops.get("set") or {}).items():
+        if f in out and vals:
+            out[f] = _facet_values(vals)
+    for f, vals in (ops.get("add") or {}).items():
+        if f in out and vals:
+            seen = {x.lower() for x in out[f]}
+            for v in _facet_values(vals):
+                if v.lower() not in seen:
+                    out[f].append(v)
+                    seen.add(v.lower())
+    return out
 
 _DELIVERY_Q_RE = re.compile(
     r"\b(?:will|would|do|does|can|could)\b[^.?!]{0,50}\b(?:deliver(?:ed|y)?|ship(?:ped)?)\b"
@@ -349,6 +523,7 @@ def compile_plan(message: str, slots: dict, state: dict,
     vocab = style_graph.load_vocab()
     occasion_nodes = _merged("occasion_nodes")
     vibe_nodes = _merged("vibe_nodes")
+    archetype_nodes = _merged("archetype_nodes")
     functional_nodes = _merged("functional_nodes")
     explicit_avoids = _merged("explicit_avoids")
     frame_shape = [s for s in (style_graph.canonical_shape(x, vocab)
@@ -414,8 +589,19 @@ def compile_plan(message: str, slots: dict, state: dict,
         ontology["occasion_nodes"] = occasion_nodes
     if vibe_nodes:
         ontology["vibe_nodes"] = vibe_nodes
+    if archetype_nodes:
+        ontology["archetype_nodes"] = archetype_nodes
     if functional_nodes:
         ontology["functional_nodes"] = functional_nodes
+    # "Remove the party thing" drops the named facet value instead of re-adding it.
+    ontology_removals: dict[str, list[str]] = {}
+    if re.search(
+            r"\b(remove|drop|delete|clear|forget|ignore|take\s+off|stop|"
+            r"no\s+more|don'?t\s+want|do\s+not\s+want|no\s+longer)\b", q):
+        for field in ("occasion_nodes", "vibe_nodes", "archetype_nodes"):
+            vals = ontology.pop(field, None)
+            if vals:
+                ontology_removals[field] = list(vals)
     if ontology:
         search_patch["ontology"] = ontology
     if explicit_avoids:
@@ -456,11 +642,31 @@ def compile_plan(message: str, slots: dict, state: dict,
                 search_patch["frame_color"] = left
             else:
                 search_patch.pop("frame_color", None)
+    for field, bucket in (("frame_material", frame_material),
+                          ("frame_type", rim_type), ("frame_size", None)):
+        negs = {str(v).lower() for v in neg_values.get(field) or []}
+        if not negs:
+            continue
+        if field in search_patch:
+            cur = search_patch[field]
+            cur_list = cur if isinstance(cur, list) else [cur]
+            left = [x for x in cur_list if str(x).lower() not in negs]
+            if left:
+                search_patch[field] = left if isinstance(cur, list) else left[0]
+            else:
+                search_patch.pop(field, None)
+        if bucket is not None:
+            bucket[:] = [x for x in bucket if str(x).lower() not in negs]
     remove_filters = [k for k in (slots.get("filter_removals") or [])
                       + ((llm or {}).get("remove_filters") or [])
                       if k in _SEARCH_FILTER_KEYS]
     remove_filters = list(dict.fromkeys(remove_filters))
     remove_values = copy.deepcopy(neg_values)
+    for k, vals in ontology_removals.items():
+        bucket = remove_values.setdefault(k, [])
+        for v in vals:
+            if v not in bucket:
+                bucket.append(v)
     for k, vals in ((llm or {}).get("remove_values") or {}).items():
         if k in _SEARCH_FILTER_KEYS:
             bucket = remove_values.setdefault(k, [])
@@ -483,6 +689,7 @@ def compile_plan(message: str, slots: dict, state: dict,
 
     plan_kw = dict(
         occasion_nodes=occasion_nodes, vibe_nodes=vibe_nodes,
+        archetype_nodes=archetype_nodes,
         functional_nodes=functional_nodes, explicit_avoids=explicit_avoids,
         frame_shape=frame_shape, frame_color=frame_color,
         frame_material=frame_material, rim_type=rim_type,
@@ -492,8 +699,11 @@ def compile_plan(message: str, slots: dict, state: dict,
 
     def make(act: str, scope_op: str, fact_target: Optional[str] = None):
         patch = search_patch if act in ("BROWSE", "REFINE_DELTA", "ORDER") else {}
+        ops = build_facet_ops(patch, remove_filters, remove_values, keeps,
+                              scope_op, q, state.get("search_filters"))
         return TurnPlan(act=act, scope_op=scope_op, fact_target=fact_target,
                         search_patch=copy.deepcopy(patch),
+                        facet_ops=ops,
                         user_patch=user_patch, explicit_keeps=keeps, **plan_kw)
 
     if _CANCEL_RE.search(q):
@@ -665,12 +875,28 @@ def compile_plan(message: str, slots: dict, state: dict,
         if attr_only:
             act = "REFINE_DELTA"
         llm_scope = (llm or {}).get("scope_op")
-        if re.search(r"\bonly\b", q) and state.get("search_filters"):
+        has_filters = bool(state.get("search_filters"))
+        reset_search = bool(re.search(
+            r"\b(new|fresh|reset|start\s+over|start\s+fresh|from\s+scratch|"
+            r"clear\s+(?:it\s+)?all|browse\s+all|show\s+me\s+(?:all|everything))\b", q))
+        explicit_reset = bool(re.search(
+            r"\b(only|new|fresh|reset|start\s+over|from\s+scratch)\b", q))
+        _ont_patch = (search_patch or {}).get("ontology")
+        new_semantic = isinstance(_ont_patch, dict) and any(
+            k in _ont_patch for k in ("occasion_nodes", "vibe_nodes",
+                                      "archetype_nodes"))
+        if llm_scope == "REPLACE_SEARCH" and (
+                explicit_reset or not has_filters or new_semantic):
+            scope = "REPLACE_SEARCH"
+        elif has_filters and explicit_reset:
             scope = "REPLACE_SEARCH"
         elif act == "REFINE_DELTA":
             scope = "NARROW_SEARCH"
         elif llm_scope == "CLEAR_FILTER":
             scope = "CLEAR_FILTER"
+        elif has_filters and not reset_search:
+            # Sticky facet stack: a new browse replaces only the facets it names.
+            scope = "NARROW_SEARCH"
         else:
             scope = "REPLACE_SEARCH"
         return make(act, scope)
@@ -752,29 +978,78 @@ def reduce_state(prev_state: Optional[dict], plan: TurnPlan,
         for k in keys or []:
             current.pop(k, None)
 
+    facet_keys = set(_FACET_LEGACY.values())
+    ont_facet_keys = set(_FACET_ONTOLOGY.values())
+    facets = facets_from_filters(filters)
+    other = {k: copy.deepcopy(v) for k, v in filters.items()
+             if k not in facet_keys and k != "facets"}
+    if isinstance(other.get("ontology"), dict):
+        ont_rest = {k: v for k, v in other["ontology"].items()
+                    if k not in ont_facet_keys}
+        if ont_rest:
+            other["ontology"] = ont_rest
+        else:
+            other.pop("ontology", None)
+    patch_ont = plan.search_patch.get("ontology")
+    patch_functional = (patch_ont.get("functional_nodes")
+                        if isinstance(patch_ont, dict) else None)
+    other_patch = {}
+    for k, v in plan.search_patch.items():
+        if k in _FACET_LEGACY_TO_FACET or k == "ontology":
+            continue
+        if k in _SEARCH_FILTER_KEYS and v not in (None, [], {}):
+            other_patch[k] = copy.deepcopy(v)
+    other_remove = [k for k in (plan.remove_filters or [])
+                    if k not in _FACET_LEGACY_TO_FACET]
+    other_remove_values = {k: v for k, v in (plan.remove_values or {}).items()
+                           if k not in _FACET_LEGACY_TO_FACET
+                           and k not in _FACET_ONTOLOGY_TO_FACET}
+
+    def _set_functional(target: dict):
+        if patch_functional:
+            target["ontology"] = dict(target.get("ontology") or {},
+                                      functional_nodes=copy.deepcopy(patch_functional))
+
     if plan.scope_op == "REPLACE_SEARCH":
-        old = dict(filters)
-        filters = {k: old[k] for k in plan.explicit_keeps if k in old}
-        _drop_keys(filters, plan.remove_filters)
-        for k, v in plan.search_patch.items():
-            if v not in (None, [], {}):
-                filters[k] = copy.deepcopy(v)
-        _drop_values(filters, plan.remove_values)
+        old = other
+        other = {k: old[k] for k in plan.explicit_keeps if k in old}
+        _drop_keys(other, other_remove)
+        for k, v in other_patch.items():
+            other[k] = copy.deepcopy(v)
+        if "ontology" not in other_remove:
+            _set_functional(other)
+        _drop_values(other, other_remove_values)
     elif plan.scope_op == "NARROW_SEARCH":
-        _drop_keys(filters, plan.remove_filters)
-        _drop_values(filters, plan.remove_values)
-        for k, v in plan.search_patch.items():
-            if v not in (None, [], {}):
-                filters[k] = copy.deepcopy(v)
+        if "ontology" in other_remove and isinstance(other.get("ontology"), dict):
+            ont_rest = {k: v for k, v in other["ontology"].items()
+                        if k != "functional_nodes"}
+            if ont_rest:
+                other["ontology"] = ont_rest
+            else:
+                other.pop("ontology", None)
+        _drop_keys(other, [k for k in other_remove if k != "ontology"])
+        _drop_values(other, other_remove_values)
+        for k, v in other_patch.items():
+            other[k] = copy.deepcopy(v)
+        if "ontology" not in other_remove:
+            _set_functional(other)
     elif plan.scope_op == "CLEAR_FILTER":
         if plan.remove_filters or plan.remove_values:
-            _drop_keys(filters, plan.remove_filters)
-            _drop_values(filters, plan.remove_values)
+            _drop_keys(other, other_remove)
+            _drop_values(other, other_remove_values)
         elif plan.search_patch:
-            for k in plan.search_patch:
-                filters.pop(k, None)
+            for k in other_patch:
+                other.pop(k, None)
+            if "ontology" in plan.search_patch:
+                other.pop("ontology", None)
         else:
-            filters = {}
+            other = {}
+
+    ops = plan.facet_ops or build_facet_ops(
+        plan.search_patch, plan.remove_filters, plan.remove_values,
+        plan.explicit_keeps, plan.scope_op)
+    facets = _apply_facet_ops(facets, ops)
+    filters = sync_facets(other, facets)
 
     state["user_facts"] = user_facts
     state["search_filters"] = filters
@@ -790,6 +1065,9 @@ def reduce_state(prev_state: Optional[dict], plan: TurnPlan,
         else:
             state.pop(legacy, None)
     state.pop("dna_delta", None)
+    if not (filters.get("facets") or {}).get("occasions") and state.get("use_case") in (
+            "party", "office", "sports", "reading"):
+        state.pop("use_case", None)
 
     if "pincode" in user_facts:
         state["pincode"] = user_facts["pincode"]

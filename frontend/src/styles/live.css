@@ -269,6 +269,19 @@ html, body, #root {
   gap: 8px;
   margin-bottom: 0;
 }
+.tryon-app .facet-chips {
+  justify-content: center;
+  padding: 0 2px;
+}
+.tryon-app .facet-chip {
+  border-color: rgba(255, 255, 255, 0.6);
+  background: rgba(255, 255, 255, 0.66);
+  backdrop-filter: var(--lm-blur);
+  -webkit-backdrop-filter: var(--lm-blur);
+  color: var(--lm-ink);
+}
+.tryon-app .facet-chip:hover:not(:disabled) { border-color: rgba(20, 20, 25, 0.28); background: rgba(255, 255, 255, 0.86); }
+.tryon-app .facet-chip:focus-visible { outline-color: var(--lm-ink); }
 .tryon-app .picks-title {
   margin: 0;
   padding: 5px 14px;
@@ -857,9 +870,8 @@ html, body, #root {
 .cg-sheet .rail-sync-chip { max-width: 100%; min-width: 0; }
 .cg-sheet .rail-sync-chip .rail-sync-v {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
 }
 .cg-sheet .rail-sync-chip.missing { border-style: dashed; border-color: rgba(20, 20, 25, 0.22); }
 .cg-sheet .rail-sync-chip:hover,
@@ -1537,8 +1549,7 @@ html, body, #root {
   .cg-rail .cg-dock-actions { justify-content: flex-start; }
   .cg-rail .rail-composer.cg-spotlight { max-width: none; }
   .cg-history-btn,
-  .cg-voice-btn,
-  .cg-sheet .rail-history-btn { display: none; }
+  .cg-voice-btn { display: none; }
   .tryon-app .picks-toolbar {
     position: fixed;
     right: 16px;
@@ -2164,9 +2175,9 @@ html, body, #root {
   .cg-sheet .rail-opt-meta {
     font-size: 11.5px;
     line-height: 1.4;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
   }
   .cg-sheet .rail-opt-foot { gap: 8px; margin-top: 2px; }
   .cg-sheet .rail-price { font-size: 14.5px; }

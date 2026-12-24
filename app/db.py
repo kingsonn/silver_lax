@@ -16,18 +16,35 @@ def pool():
         _pool = psycopg_pool.ConnectionPool(
             cfg.DATABASE_URL, min_size=1, max_size=8, open=True,
             timeout=POOL_TIMEOUT_S, max_lifetime=300.0, max_idle=120.0,
-            check=psycopg_pool.ConnectionPool.check_connection,
+            check=None,
             kwargs={"prepare_threshold": None, "autocommit": True,
                     "connect_timeout": int(POOL_TIMEOUT_S)})
     return _pool
 
 
+def _run(fn):
+    """Run fn(conn) on a pooled connection, retrying once on a dead connection.
+
+    A per-checkout health query doubles every helper's round trips; instead a
+    connection broken by a DB restart surfaces as OperationalError here and is
+    replaced by one fresh attempt.
+    """
+    for attempt in (0, 1):
+        try:
+            with pool().connection() as c:
+                return fn(c)
+        except psycopg.OperationalError:
+            if attempt:
+                raise
+
+
 def query(sql, params=None):
-    with pool().connection() as c:
+    def run(c):
         cur = c.execute(sql, params)
         rows = cur.fetchall()
         cols = [d.name for d in cur.description] if cur.description else []
         return [dict(zip(cols, r)) for r in rows]
+    return _run(run)
 
 
 def one(sql, params=None):
@@ -36,18 +53,19 @@ def one(sql, params=None):
 
 
 def execute(sql, params=None):
-    with pool().connection() as c:
-        return c.execute(sql, params).rowcount
+    return _run(lambda c: c.execute(sql, params).rowcount)
 
 
 def execute_many(sql, rows):
     """Single round trip batch write (used for buffered trace logs)."""
     if not rows:
         return 0
-    with pool().connection() as c:
+
+    def run(c):
         with c.cursor() as cur:
             cur.executemany(sql, rows)
         return len(rows)
+    return _run(run)
 
 
 def call(fn_name, params):
@@ -55,9 +73,7 @@ def call(fn_name, params):
     sql = psycopg.sql.SQL("select {}({}) as result").format(
         psycopg.sql.Identifier(fn_name),
         psycopg.sql.SQL(",").join(psycopg.sql.Placeholder() * len(params)))
-    with pool().connection() as c:
-        cur = c.execute(sql, params)
-        return cur.fetchone()[0]
+    return _run(lambda c: c.execute(sql, params).fetchone()[0])
 
 
 def pipeline(ops):
@@ -68,8 +84,9 @@ def pipeline(ops):
     """
     if not ops:
         return []
-    out = []
-    with pool().connection() as c:
+
+    def run(c):
+        out = []
         cursors = []
         with c.pipeline():
             for sql, params, many in ops:
@@ -85,7 +102,8 @@ def pipeline(ops):
                 out.append([dict(zip(cols, r)) for r in cur.fetchall()])
             else:
                 out.append(cur.rowcount)
-    return out
+        return out
+    return _run(run)
 
 
 def js(value):

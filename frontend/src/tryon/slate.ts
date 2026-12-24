@@ -21,6 +21,9 @@ export type SlateFilters = {
   categories: string[];
   sizes: string[];
   genders: string[];
+  occasions: string[];
+  vibes: string[];
+  archetypes: string[];
   maxPriceRupees: number | null;
 };
 
@@ -33,8 +36,172 @@ export const EMPTY_FILTERS: SlateFilters = {
   categories: [],
   sizes: [],
   genders: [],
+  occasions: [],
+  vibes: [],
+  archetypes: [],
   maxPriceRupees: null,
 };
+
+export const FACET_LABELS: Record<string, string> = {
+  wedding_festive: "Wedding Festive",
+  office_boardroom: "Office Boardroom",
+  daily_casual: "Daily Casual",
+  date_night: "Date Night",
+  college_study: "College Study",
+  travel_outdoor: "Travel Outdoor",
+  gym_active: "Gym Active",
+  festival_ethnic: "Festival Ethnic",
+  job_interview: "Job Interview",
+  party_nightout: "Party Nightout",
+  brunch_cafe: "Brunch Cafe",
+  beach_resort: "Beach Resort",
+  mountain_trek: "Mountain Trek",
+  road_trip: "Road Trip",
+  concert_gig: "Concert Gig",
+  wedding_guest: "Wedding Guest",
+  gaming_streamer: "Gaming Streamer",
+  work_from_home: "Work From Home",
+  school_kids: "School Kids",
+  night_drive: "Night Drive",
+  daily_commute: "Daily Commute",
+  business_travel: "Business Travel",
+  pre_wedding_shoot: "Pre Wedding Shoot",
+  monsoon_rainy: "Monsoon Rainy",
+  winter_layering: "Winter Layering",
+  summer_sunny: "Summer Sunny",
+  book_club: "Book Club",
+  networking_event: "Networking Event",
+  fashion_week: "Fashion Week",
+  weekend_getaway: "Weekend Getaway",
+  minimal_quiet_luxury: "Minimal Quiet Luxury",
+  bold_statement: "Bold Statement",
+  intellectual_startup_founder: "Intellectual Startup Founder",
+  retro_vintage: "Retro Vintage",
+  soft_approachable: "Soft Approachable",
+  sharp_executive: "Sharp Executive",
+  harry_potter_round_wire: "Harry Potter Round Wire",
+  trendy_editorial: "Trendy Editorial",
+  sporty_athleisure: "Sporty Athleisure",
+  artsy_creative: "Artsy Creative",
+  preppy_clean: "Preppy Clean",
+  edgy_goth: "Edgy Goth",
+  warm_earthy: "Warm Earthy",
+  tech_modern: "Tech Modern",
+  glam_glossy: "Glam Glossy",
+  breezy_boho: "Breezy Boho",
+  confident_power: "Confident Power",
+  korean_soft: "Korean Soft",
+  desi_royal: "Desi Royal",
+  streetwear_hype: "Streetwear Hype",
+  harry_potter: "Harry Potter",
+  clark_kent: "Clark Kent",
+  steve_jobs: "Steve Jobs",
+  vintage_librarian: "Vintage Librarian",
+  barbie_girl: "Barbie Girl",
+  john_wick: "John Wick",
+  kpop_idol: "K-Pop Idol",
+  matrix: "Matrix",
+  james_bond: "James Bond",
+  audrey_hepburn: "Audrey Hepburn",
+  rockstar: "Rockstar",
+  mafia_don: "Mafia Don",
+  biker: "Biker",
+  tech_founder: "Tech Founder",
+  detective: "Detective",
+  professor: "Professor",
+  anime_hero: "Anime Hero",
+  royal_heir: "Royal Heir",
+  pilot: "Pilot",
+  rapper: "Rapper",
+  influencer_glam: "Influencer Glam",
+  ceo: "CEO",
+  futurist: "Futurist",
+  desi_shaadi_guest: "Desi Shaadi Guest",
+  korean_oppa: "Korean Oppa",
+};
+
+// Preferred shapes|colours per ontology node for soft re-ranking of the Mirror slate.
+const FACET_HINTS: Record<string, string> = {
+  wedding_festive: "cat-eye,oval|gold,pink",
+  office_boardroom: "rectangle,square|black,grey",
+  daily_casual: "rectangle,round|tortoise,black",
+  date_night: "cat-eye,oval|gold,black",
+  college_study: "round,rectangle|transparent,black",
+  travel_outdoor: "aviator,rectangle|brown,grey",
+  gym_active: "rectangle,oval|black,blue",
+  festival_ethnic: "cat-eye,oval|gold,red",
+  job_interview: "rectangle,square|black,grey",
+  party_nightout: "cat-eye,geometric|red,black",
+  brunch_cafe: "round,cat-eye|tortoise,transparent",
+  beach_resort: "aviator,oval|brown,transparent",
+  mountain_trek: "rectangle,aviator|black,brown",
+  road_trip: "aviator,rectangle|black,brown",
+  concert_gig: "geometric,cat-eye|black,silver",
+  wedding_guest: "cat-eye,oval|gold,red",
+  gaming_streamer: "rectangle,square|black,blue",
+  work_from_home: "rectangle,round|transparent,black",
+  school_kids: "round,oval|blue,black",
+  night_drive: "rectangle,square|black,brown",
+  daily_commute: "rectangle,round|black,brown",
+  business_travel: "rectangle,square|black,grey",
+  pre_wedding_shoot: "cat-eye,oval|gold,red",
+  monsoon_rainy: "rectangle,round|transparent,blue",
+  winter_layering: "rectangle,square|brown,black",
+  summer_sunny: "aviator,round|transparent,gold",
+  book_club: "round,oval|tortoise,brown",
+  networking_event: "rectangle,square|black,silver",
+  fashion_week: "geometric,cat-eye|transparent,silver",
+  weekend_getaway: "aviator,round|brown,transparent",
+  minimal_quiet_luxury: "round,oval|gold,silver",
+  bold_statement: "geometric,cat-eye|red,black",
+  intellectual_startup_founder: "rectangle,round|black,tortoise",
+  retro_vintage: "clubmaster,round|tortoise,brown",
+  soft_approachable: "round,oval|pink,transparent",
+  sharp_executive: "rectangle,square|black,grey",
+  harry_potter_round_wire: "round,oval|black,silver",
+  trendy_editorial: "geometric,oval|transparent,silver",
+  sporty_athleisure: "round,rectangle|black,blue",
+  artsy_creative: "geometric,round|transparent,tortoise",
+  preppy_clean: "rectangle,round|tortoise,brown",
+  edgy_goth: "square,geometric|black",
+  warm_earthy: "round,oval|tortoise,brown",
+  tech_modern: "geometric,rectangle|transparent,blue",
+  glam_glossy: "cat-eye,oval|gold,pink",
+  breezy_boho: "round,oval|tortoise,gold",
+  confident_power: "rectangle,square|black,gold",
+  korean_soft: "round,oval|transparent,pink",
+  desi_royal: "cat-eye,geometric|gold,red",
+  streetwear_hype: "geometric,square|orange,blue",
+  harry_potter: "round,oval|black,silver",
+  clark_kent: "rectangle,square|black",
+  steve_jobs: "round,oval|silver,grey",
+  vintage_librarian: "clubmaster,round|tortoise,brown",
+  barbie_girl: "oval,cat-eye|pink,transparent",
+  john_wick: "rectangle,square|black",
+  kpop_idol: "cat-eye,round|transparent,silver",
+  matrix: "oval,round|black",
+  james_bond: "rectangle,oval|black,silver",
+  audrey_hepburn: "cat-eye,oval|black,tortoise",
+  rockstar: "aviator,geometric|black,red",
+  mafia_don: "oval,round|black,brown",
+  biker: "aviator,square|black,brown",
+  tech_founder: "rectangle,round|black,grey",
+  detective: "clubmaster,round|tortoise,brown",
+  professor: "round,rectangle|tortoise,brown",
+  anime_hero: "geometric,round|blue,silver",
+  royal_heir: "cat-eye,oval|gold,red",
+  pilot: "aviator,square|black,gold",
+  rapper: "square,geometric|black,gold",
+  influencer_glam: "cat-eye,oval|pink,gold",
+  ceo: "rectangle,square|black,grey",
+  futurist: "geometric,rectangle|silver,transparent",
+  desi_shaadi_guest: "cat-eye,oval|gold,red",
+  korean_oppa: "round,oval|transparent,black",
+};
+
+export function facetLabel(id: string): string {
+  return FACET_LABELS[id] ?? id.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 const SHAPE_CANON: Record<string, string> = {
   round: "round",
@@ -162,6 +329,13 @@ export function compileSlateFilters(raw: unknown): SlateFilters {
       : [];
   for (const entry of entries) {
     const key = constraintKey(entry);
+    if (key === "ontology" && entry.value && typeof entry.value === "object") {
+      const ont = entry.value as Record<string, unknown>;
+      out.occasions.push(...listValue(ont.occasion_nodes));
+      out.vibes.push(...listValue(ont.vibe_nodes));
+      out.archetypes.push(...listValue(ont.archetype_nodes));
+      continue;
+    }
     const values = listValue(entry.value ?? entry.text);
     if (!values.length) continue;
     switch (key) {
@@ -197,6 +371,17 @@ export function compileSlateFilters(raw: unknown): SlateFilters {
       case "gender":
         out.genders.push(...values.map((v) => v.trim().toLowerCase()));
         break;
+      case "occasions":
+        out.occasions.push(...values.map((v) => v.trim().toLowerCase().replace(/\s+/g, "_")));
+        break;
+      case "vibes":
+      case "vibe":
+        out.vibes.push(...values.map((v) => v.trim().toLowerCase().replace(/\s+/g, "_")));
+        break;
+      case "archetypes":
+      case "archetype":
+        out.archetypes.push(...values.map((v) => v.trim().toLowerCase().replace(/\s+/g, "_")));
+        break;
       case "budget_paise": {
         const n = Number(values[0]);
         if (Number.isFinite(n) && n > 0) out.maxPriceRupees = n / 100;
@@ -213,6 +398,9 @@ export function compileSlateFilters(raw: unknown): SlateFilters {
   out.categories = uniq(out.categories);
   out.sizes = uniq(out.sizes);
   out.genders = uniq(out.genders);
+  out.occasions = uniq(out.occasions);
+  out.vibes = uniq(out.vibes);
+  out.archetypes = uniq(out.archetypes);
   out.active = !!(
     out.shapes.length ||
     out.colors.length ||
@@ -221,6 +409,9 @@ export function compileSlateFilters(raw: unknown): SlateFilters {
     out.categories.length ||
     out.sizes.length ||
     out.genders.length ||
+    out.occasions.length ||
+    out.vibes.length ||
+    out.archetypes.length ||
     out.maxPriceRupees !== null
   );
   return out;
@@ -236,8 +427,96 @@ export function filtersKey(f: SlateFilters): string {
     categories: f.categories,
     sizes: f.sizes,
     genders: f.genders,
+    occasions: f.occasions,
+    vibes: f.vibes,
+    archetypes: f.archetypes,
     maxPrice: f.maxPriceRupees,
   });
+}
+
+export type FacetChip = {
+  key: string;
+  label: string;
+  dimension: string;
+  removeText: string;
+};
+
+const CHIP_KEYS: Record<
+  string,
+  { dim: string; noun: string; kind: "plain" | "title" }
+> = {
+  shapes: { dim: "shape", noun: "shape filter", kind: "plain" },
+  shape: { dim: "shape", noun: "shape filter", kind: "plain" },
+  colors: { dim: "colour", noun: "frame filter", kind: "plain" },
+  color: { dim: "colour", noun: "frame filter", kind: "plain" },
+  colour: { dim: "colour", noun: "frame filter", kind: "plain" },
+  material: { dim: "material", noun: "filter", kind: "plain" },
+  materials: { dim: "material", noun: "filter", kind: "plain" },
+  frame_type: { dim: "rim", noun: "filter", kind: "plain" },
+  rim: { dim: "rim", noun: "filter", kind: "plain" },
+  rim_type: { dim: "rim", noun: "filter", kind: "plain" },
+  frame_size: { dim: "size", noun: "size filter", kind: "plain" },
+  size: { dim: "size", noun: "size filter", kind: "plain" },
+  occasions: { dim: "occasion", noun: "occasion", kind: "title" },
+  vibes: { dim: "vibe", noun: "vibe", kind: "title" },
+  vibe: { dim: "vibe", noun: "vibe", kind: "title" },
+  archetypes: { dim: "archetype", noun: "look", kind: "title" },
+  archetype: { dim: "archetype", noun: "look", kind: "title" },
+};
+
+/** Active facets as removable chips, shared by the chat rail and the Mirror slate. */
+export function facetChips(raw: unknown): FacetChip[] {
+  type ConstraintEntry = { key?: string; value?: unknown; text?: string; label?: string };
+  const entries: ConstraintEntry[] = Array.isArray(raw)
+    ? (raw as ConstraintEntry[])
+    : raw && typeof raw === "object"
+      ? Object.entries(raw as Record<string, unknown>).map(([key, value]) => ({ key, value }))
+      : [];
+  const chips: FacetChip[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const spec = CHIP_KEYS[constraintKey(entry)];
+    if (!spec) continue;
+    const values = listValue(entry.value ?? entry.text);
+    for (const rawValue of values) {
+      const value = rawValue.trim();
+      if (!value) continue;
+      const label =
+        spec.kind === "title"
+          ? facetLabel(value.toLowerCase().replace(/\s+/g, "_"))
+          : value.replace(/\b\w/g, (c) => c.toUpperCase());
+      const key = `${spec.dim}:${value.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      chips.push({
+        key,
+        label,
+        dimension: spec.dim,
+        removeText: `remove the ${label} ${spec.noun}`,
+      });
+    }
+  }
+  return chips;
+}
+
+function facetHintScore(c: ScoredCandidate, filters: SlateFilters): number {
+  const ids = [...filters.occasions, ...filters.vibes, ...filters.archetypes];
+  if (!ids.length) return 0;
+  const shape = c.features.shape;
+  const fams = colorFamilies(c.item.color);
+  let total = 0;
+  let hit = 0;
+  for (const id of ids) {
+    const hint = FACET_HINTS[id];
+    if (!hint) continue;
+    const [shapesRaw, colorsRaw] = hint.split("|");
+    const shapes = shapesRaw.split(",").filter(Boolean).map(canonShape);
+    const colors = colorsRaw.split(",").filter(Boolean);
+    total += 1;
+    if (shapes.includes(shape)) hit += 1;
+    else if (colors.some((col) => fams.includes(col))) hit += 0.8;
+  }
+  return total ? hit / total : 0;
 }
 
 export function picksKey(picks: { sku_id?: string }[] | undefined): string {
@@ -295,6 +574,9 @@ function filterLabel(filters: SlateFilters): string {
   if (filters.categories.length) bits.push(filters.categories.join("/"));
   if (filters.sizes.length) bits.push(`${filters.sizes.join("/")} size`);
   if (filters.genders.length) bits.push(filters.genders.join("/"));
+  if (filters.occasions.length) bits.push(...filters.occasions.map(facetLabel));
+  if (filters.vibes.length) bits.push(...filters.vibes.map(facetLabel));
+  if (filters.archetypes.length) bits.push(...filters.archetypes.map(facetLabel));
   if (filters.maxPriceRupees !== null) bits.push(`under ₹${Math.round(filters.maxPriceRupees)}`);
   return bits.join(" · ");
 }
@@ -478,6 +760,8 @@ export function rankSlate(opts: SlateOptions): SlateResult {
       const chk = checkFilters(c, filters);
       s += W_SOFT * (chk.total ? chk.matched / chk.total : 0) * rrf(0);
     }
+    const facetHint = facetHintScore(c, filters);
+    if (facetHint > 0) s += 0.5 * facetHint * rrf(0);
     return { c, fused: s };
   });
   fused.sort(

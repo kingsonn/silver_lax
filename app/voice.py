@@ -9,6 +9,7 @@ and the Mirror stay in sync with what was said. Business logic stays in
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import re
 import time
@@ -49,6 +50,53 @@ from pipecat.transports.websocket.fastapi import (
 )
 from pipecat.workers.runner import WorkerRunner
 
+class SpeechGatedAudioFilter(FrameProcessor):
+    """Forward mic audio to STT only during speech (+ a short tail).
+
+    Keeps a pre-roll buffer so the first word is never clipped, and passes all
+    non-audio frames (including VAD start/stop, which drive STT flush and
+    endpointing) straight through. VAD stays upstream and still hears every
+    frame, so detection, barge-in and transcripts are unchanged; silence is
+    simply not billed as streamed STT audio.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._speaking = False
+        self._tail_until = 0.0
+        self._pre_roll: deque[InputAudioRawFrame] = deque()
+        self._pre_roll_bytes = 0
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, VADUserStartedSpeakingFrame):
+            self._speaking = True
+            self._tail_until = 0.0
+            while self._pre_roll:
+                await self.push_frame(self._pre_roll.popleft(), direction)
+            self._pre_roll_bytes = 0
+            await self.push_frame(frame, direction)
+            return
+        if isinstance(frame, VADUserStoppedSpeakingFrame):
+            self._speaking = False
+            self._tail_until = time.monotonic() + STT_TAIL_S
+            await self.push_frame(frame, direction)
+            return
+        if isinstance(frame, InputAudioRawFrame):
+            now = time.monotonic()
+            if self._speaking or now < self._tail_until:
+                await self.push_frame(frame, direction)
+                return
+            self._pre_roll.append(frame)
+            self._pre_roll_bytes += len(frame.audio)
+            limit = int(STT_PRE_ROLL_S * BYTES_PER_SECOND)
+            while self._pre_roll and self._pre_roll_bytes > limit:
+                old = self._pre_roll.popleft()
+                self._pre_roll_bytes -= len(old.audio)
+            return
+        await self.push_frame(frame, direction)
+
+
 def _patch_sarvam_stt_proxy() -> None:
     """Sarvam's STT SDK uses the legacy websockets client, which ignores HTTPS_PROXY.
 
@@ -74,7 +122,10 @@ _patch_sarvam_stt_proxy()
 
 SAMPLE_RATE = 16000
 BYTES_PER_SECOND = SAMPLE_RATE * 2
-THINKING_FILLER_DELAY_S = 0.9
+THINKING_FILLER_DELAY_S = 1.5
+LLM_FILLER_SETTLE_S = 0.4
+STT_PRE_ROLL_S = 0.3
+STT_TAIL_S = 0.6
 THINKING_LINE = "One moment, let me check that for you."
 FALLBACK_LINE = "Sorry, I didn't catch that. Could you say it again?"
 HOT_LINES = {THINKING_LINE, FALLBACK_LINE}
@@ -365,9 +416,14 @@ class VoiceAgentProcessor(FrameProcessor):
         await self.channel.send({"type": "transcript", "text": text, "source": source, "turn": turn})
 
         reply_holder: dict = {}
+        llm_started = asyncio.Event()
 
         async def filler():
-            await asyncio.sleep(THINKING_FILLER_DELAY_S)
+            try:
+                await asyncio.wait_for(llm_started.wait(), timeout=THINKING_FILLER_DELAY_S)
+                await asyncio.sleep(LLM_FILLER_SETTLE_S)
+            except asyncio.TimeoutError:
+                pass
             if not reply_holder and self._gen == gen:
                 await self.channel.send({"type": "thinking", "text": THINKING_LINE, "turn": turn})
                 self._turn_tts_chars += len(THINKING_LINE)
@@ -378,6 +434,8 @@ class VoiceAgentProcessor(FrameProcessor):
         def stage_sink(ev):
             if self._loop is None:
                 return
+            if ev.get("stage") == "intent_llm":
+                self._loop.call_soon_threadsafe(llm_started.set)
             asyncio.run_coroutine_threadsafe(
                 self.channel.send({"type": "stage", "label": ev.get("label", ""), "turn": turn}),
                 self._loop)
@@ -494,7 +552,7 @@ async def handle_websocket(websocket: WebSocket, session_id: str | None = None) 
     ))
     vad = SileroVADAnalyzer(
         sample_rate=SAMPLE_RATE,
-        params=VADParams(confidence=0.55, start_secs=0.15, stop_secs=0.45, min_volume=0.35),
+        params=VADParams(confidence=0.55, start_secs=0.15, stop_secs=0.30, min_volume=0.35),
     )
     stt = SarvamSTTService(
         api_key=cfg.SARVAM_API_KEY,
@@ -513,6 +571,7 @@ async def handle_websocket(websocket: WebSocket, session_id: str | None = None) 
     pipeline = Pipeline([
         transport.input(),
         VADProcessor(vad_analyzer=vad),
+        SpeechGatedAudioFilter(),
         stt,
         agent_proc,
         tts,

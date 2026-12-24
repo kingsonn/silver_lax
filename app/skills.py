@@ -21,7 +21,8 @@ TRACE_INSERT = (
 )
 
 _CACHE = {"rules": (0.0, None), "pins": (0.0, {}), "catalog": (0.0, None),
-          "customers": (0.0, None)}
+          "customers": (0.0, None), "stock": {}}
+STOCK_TTL_S = 15.0
 
 
 class Trace:
@@ -188,23 +189,36 @@ ZONE_STORES = {"North": "ST-DEL", "West": "ST-MUM", "South": "ST-BLR",
                "East": "ST-HYD", "Central": "ST-MUM", "North East": "ST-DEL"}
 
 
+def invalidate_stock():
+    _CACHE["stock"] = {}
+
+
 def stock_snapshot(pincode: str | None = None) -> dict:
     """Per-SKU ATP. With a serviceable pincode, prefer the zone's store ATP
-    and fall back to global ATP when that store has none."""
+    and fall back to global ATP when that store has none. Cached briefly;
+    invalidated on every committed order."""
     pin = get_pin(pincode) if pincode else None
     store = ZONE_STORES.get((pin or {}).get("zone")) if pin and pin.get("serviceable") else None
+    key = store or "__all__"
+    now = time.time()
+    hit = _CACHE["stock"].get(key)
+    if hit and now - hit[0] < STOCK_TTL_S:
+        return hit[1]
     if store:
         rows = db.query(
             "select sku_id, "
             "coalesce(sum(case when store_id = %s then atp_qty else 0 end),0)::int as preferred, "
             "coalesce(sum(atp_qty),0)::int as atp from sku_stock "
             "group by sku_id", [store])
-        return {r["sku_id"]: (r["preferred"] if r["preferred"] > 0 else r["atp"])
+        snap = {r["sku_id"]: (r["preferred"] if r["preferred"] > 0 else r["atp"])
                 for r in rows}
-    rows = db.query(
-        "select sku_id, coalesce(sum(atp_qty),0)::int as atp from sku_stock "
-        "group by sku_id")
-    return {r["sku_id"]: r["atp"] for r in rows}
+    else:
+        rows = db.query(
+            "select sku_id, coalesce(sum(atp_qty),0)::int as atp from sku_stock "
+            "group by sku_id")
+        snap = {r["sku_id"]: r["atp"] for r in rows}
+    _CACHE["stock"][key] = (now, snap)
+    return snap
 
 
 # --------------------------------------------------------------------------
@@ -224,6 +238,12 @@ _BUTTON_CLICKS = {
 _BARE_PIN_RE = re.compile(r"^\d{6}$")
 _BARE_ORDINAL_RE = re.compile(r"^(?:[1-9]|10)$")
 _BARE_SKU_RE = re.compile(r"^SYN-[A-Za-z0-9]+$")
+_ROTATE_RE = re.compile(
+    r"^(?:please\s+)?(?:show(?:\s+me)?\s+|give\s+me\s+|find\s+|i\s+want\s+)?"
+    r"(?:something\s+(?:different|else|new)|another(?:\s+one)?|"
+    r"other\s+(?:options?|frames?|ones?)|more\s+(?:options?|frames?|"
+    r"like\s+(?:this|these))|next\s+(?:ones?|options?|frames?)|show\s+more)"
+    r"(?:\s+please)?$", re.I)
 
 
 def is_llm_fast_path(message: str, slots: dict) -> bool:
@@ -238,13 +258,16 @@ def is_llm_fast_path(message: str, slots: dict) -> bool:
         return True
     if slots.get("dna_delta"):
         return True
+    if _ROTATE_RE.match(low):
+        return True
     structured_keys = ("pincode", "budget_inr", "budget_paise", "deadline_iso",
                        "rx", "zero_power", "affirmative", "selection_ordinal",
                        "lens_type", "payment_status", "basket_choice",
                        "gold_choice", "frame_type")
     if any(slots.get(k) not in (None, False, [], "") for k in structured_keys):
         words = re.findall(r"[a-zA-Z0-9₹]+", low)
-        if len(words) <= 6 and not intent.needs_llm(slots):
+        limit = 10 if slots.get("deadline_iso") else 6
+        if len(words) <= limit and not intent.needs_llm(slots):
             return True
     return False
 
@@ -260,6 +283,7 @@ def skill_intent_compile(message, trace, *, session_cost_paise=0,
                and intent.needs_llm(slots)) \
         or force_llm_fail is not None
     if use_llm and force_llm_fail is None:
+        trace.stage("intent_llm", "Understanding your request")
         # fast_path stays 0-LLM; natural language always goes to the compiler
         pass
     if use_llm:
@@ -346,6 +370,13 @@ def _material_match(mat, m):
     return mat == m.lower()
 
 
+def _listify(value) -> list[str]:
+    if value in (None, "", False):
+        return []
+    seq = value if isinstance(value, (list, tuple, set)) else [value]
+    return [str(v).strip() for v in seq if str(v).strip()]
+
+
 def filter_catalog(search: dict, trace: Trace, limit=80, stock=None) -> list:
     """Pure-Python filter over the cached catalog + a live stock snapshot.
 
@@ -357,35 +388,37 @@ def filter_catalog(search: dict, trace: Trace, limit=80, stock=None) -> list:
     catalog = load_catalog()
     if stock is None:
         stock = stock_snapshot()
-    size = (search.get("frame_size") or "").lower()
-    shapes = {s.lower() for s in (search.get("shapes") or [])}
-    colors = search.get("colors") or []
-    gender = search.get("gender")
-    material = search.get("material")
-    frame_type = (search.get("frame_type") or "").lower()
+    sizes = [s.lower() for s in _listify(search.get("frame_size"))]
+    shapes = {s.lower() for s in _listify(search.get("shapes"))}
+    colors = _listify(search.get("colors"))
+    genders = _listify(search.get("gender"))
+    materials = _listify(search.get("material"))
+    frame_types = [t.lower() for t in _listify(search.get("frame_type"))]
     brand = (search.get("brand") or "").lower()
     excl_sun = search.get("exclude_sunglasses", True)
     rows = []
     for c in catalog:
-        if size and (c.get("frame_size") or "").lower() != size:
+        if sizes and (c.get("frame_size") or "").lower() not in sizes:
             continue
         if shapes and (c.get("frame_shape") or "").lower() not in shapes:
             continue
         if colors and not _color_match(c.get("frame_color"), colors):
             continue
-        if gender:
+        if genders:
             pg = c.get("product_gender")
-            if gender in ("Men", "Women"):
-                if pg not in (gender, "Unisex"):
-                    continue
-            elif gender in ("Boys", "Girls"):
-                if pg not in (gender, "Unisex"):
-                    continue
-            elif pg != gender:
+            ok = False
+            for gender in genders:
+                if gender in ("Men", "Women"):
+                    ok = ok or pg in (gender, "Unisex")
+                elif gender in ("Boys", "Girls"):
+                    ok = ok or pg in (gender, "Unisex")
+                else:
+                    ok = ok or pg == gender
+            if not ok:
                 continue
-        if material and not _material_match(c.get("frame_material"), material):
+        if materials and not any(_material_match(c.get("frame_material"), m) for m in materials):
             continue
-        if frame_type and (c.get("frame_type") or "").lower() != frame_type:
+        if frame_types and (c.get("frame_type") or "").lower() not in frame_types:
             continue
         if brand and (c.get("brand") or "").lower() != brand:
             continue
@@ -530,6 +563,8 @@ def commit_cart(*, idempotency_key, session_id, items, pincode,
         bool(has_active_gold), bool(use_gold), payment_status,
         int(max_budget_paise) if max_budget_paise is not None else None,
     ])
+    if res.get("status") == "COMMITTED":
+        invalidate_stock()
     ms = int((time.perf_counter() - t0) * 1000)
     trace.add(6, "cart_commit_tx",
               {"idempotency_key": idempotency_key, "items": [
@@ -1150,11 +1185,19 @@ def load_ontology_rows(force: bool = False) -> list:
 
 
 def _hard_filter_ontology_rows(rows: list, filters: dict) -> list:
-    shapes = {style_graph.canonical_shape(s) or str(s).lower() for s in (filters.get("frame_shape") or [])}
-    colors = {str(c).lower() for c in (filters.get("frame_color") or [])}
-    mats = {style_graph.canonical_material(m) or str(m) for m in (filters.get("frame_material") or [])}
-    rims = {style_graph.canonical_rim(r) or str(r) for r in (filters.get("frame_type") or [])}
-    size = filters.get("frame_size")
+    facets = filters.get("facets") if isinstance(filters.get("facets"), dict) else {}
+    shapes = {style_graph.canonical_shape(s) or str(s).lower()
+              for s in _listify(facets.get("shapes") or filters.get("frame_shape"))}
+    colors = {str(c).lower() for c in
+              _listify(facets.get("colors") or filters.get("frame_color"))}
+    mats = {style_graph.canonical_material(m) or str(m)
+            for m in _listify(facets.get("materials") or filters.get("frame_material"))}
+    rims = {style_graph.canonical_rim(r) or str(r)
+            for r in _listify(facets.get("rims") or filters.get("frame_type"))}
+    sizes = {str(s).lower() for s in
+             _listify(facets.get("sizes") or filters.get("frame_size"))}
+    genders = {str(g).lower() for g in
+               _listify(facets.get("genders") or filters.get("gender"))}
     out = []
     for r in rows:
         if shapes and style_graph.row_shape(r) not in shapes:
@@ -1162,7 +1205,7 @@ def _hard_filter_ontology_rows(rows: list, filters: dict) -> list:
         if colors:
             fam = style_graph.color_family_of_row(r)
             cname = str(r.get("frame_color") or "").lower()
-            if not any((c in cname) or (c == fam) or (c == style_graph.color_family(c)) for c in colors):
+            if not any((c in cname) or (c == fam) for c in colors):
                 continue
         if mats:
             mat = str(r.get("frame_material") or "").lower()
@@ -1172,27 +1215,76 @@ def _hard_filter_ontology_rows(rows: list, filters: dict) -> list:
         if rims:
             if str(r.get("frame_type") or "") not in rims:
                 continue
-        if size and str(r.get("frame_size") or "").lower() != str(size).lower():
+        if sizes and str(r.get("frame_size") or "").lower() not in sizes:
             continue
+        if genders:
+            pg = str(r.get("product_gender") or "").lower()
+            ok = False
+            for g in genders:
+                if g in ("men", "women", "boys", "girls"):
+                    ok = ok or pg in (g, "unisex")
+                else:
+                    ok = ok or pg == g
+            if not ok:
+                continue
         out.append(r)
     return out
+
+
+# Relaxation ladder used when the stacked filters match nothing: drop the
+# softest soft facet first, then the hardest hard filter (shape before colour).
+_RELAX_LADDER = (
+    ("archetypes", None, "archetype"),
+    ("vibes", None, "vibe"),
+    ("occasions", None, "occasion"),
+    ("shapes", "frame_shape", "shape"),
+    ("colors", "frame_color", "colour"),
+    ("materials", "frame_material", "material"),
+    ("rims", "frame_type", "rim type"),
+    ("sizes", "frame_size", "size"),
+    ("genders", "gender", "gender"),
+)
+
+
+def _relax_filters_until_match(pool: list, filters: dict) -> tuple[list, list[str]]:
+    trial = dict(filters)
+    dropped: list[str] = []
+    for facet, hard_key, label in _RELAX_LADDER:
+        if hard_key is None:
+            continue
+        facets = trial.get("facets")
+        has_hard = bool(_listify(trial.get(hard_key)))
+        has_facet = isinstance(facets, dict) and bool(_listify(facets.get(facet)))
+        if not (has_hard or has_facet):
+            continue
+        trial.pop(hard_key, None)
+        if has_facet:
+            trial["facets"] = {k: v for k, v in facets.items() if k != facet}
+        rows = _hard_filter_ontology_rows(pool, trial)
+        dropped.append(label)
+        if rows:
+            return rows, dropped
+    return [], dropped
 
 
 def semantic_search(filters: dict, trace: Trace, *, stock=None, limit: int = 10,
                     appearance: dict | None = None, message: str = "",
                     selected_sku: str | None = None,
-                    reference_embedding: list | None = None) -> list:
+                    reference_embedding: list | None = None,
+                    relax: dict | None = None) -> list:
     """Hybrid lexical + ontology + continuous + embedding ranking over all
     catalogue SKUs, hard-filtered to in-stock rows."""
     t0 = time.perf_counter()
     trace.stage("style_graph", "Matching style, occasion and comfort traits")
     filters = filters or {}
     ontology = filters.get("ontology") or {}
+    facets = filters.get("facets") if isinstance(filters.get("facets"), dict) else {}
     continuous = dict(filters.get("continuous_targets") or {})
     avoids = list(ontology.get("explicit_avoids") or []) + list(filters.get("explicit_avoids") or [])
     vector = style_graph.resolve_ontology({
-        "occasion_nodes": ontology.get("occasion_nodes") or [],
-        "vibe_nodes": ontology.get("vibe_nodes") or [],
+        "occasion_nodes": ontology.get("occasion_nodes") or facets.get("occasions") or [],
+        "vibe_nodes": ontology.get("vibe_nodes") or facets.get("vibes") or [],
+        "archetype_nodes": ontology.get("archetype_nodes") or facets.get("archetypes") or [],
         "functional_nodes": ontology.get("functional_nodes") or [],
     }, avoids)
     rows = load_ontology_rows()
@@ -1203,8 +1295,15 @@ def semantic_search(filters: dict, trace: Trace, *, stock=None, limit: int = 10,
         item["atp_qty"] = int(snap.get(item["sku_id"], 0) or 0)
         pool.append(item)
     filtered = _hard_filter_ontology_rows(pool, filters)
-    if len(filtered) >= limit:
+    dropped: list[str] = []
+    if filtered:
         pool = filtered
+    else:
+        relaxed_rows, dropped = _relax_filters_until_match(pool, filters)
+        if relaxed_rows:
+            pool = relaxed_rows
+    if relax is not None:
+        relax["dropped"] = dropped
     if appearance is None:
         appearance = {}
     ref_emb = reference_embedding
@@ -1218,9 +1317,10 @@ def semantic_search(filters: dict, trace: Trace, *, stock=None, limit: int = 10,
         require_in_stock=True, limit=max(limit, 24), reference_embedding=ref_emb)
     ms = int((time.perf_counter() - t0) * 1000)
     trace.add(5, "style_graph_search", {
-        "ontology": {k: ontology.get(k) for k in ("occasion_nodes", "vibe_nodes", "functional_nodes")},
+        "ontology": {k: ontology.get(k) for k in ("occasion_nodes", "vibe_nodes", "archetype_nodes", "functional_nodes")},
         "avoids": avoids, "continuous": continuous,
-        "hard_filters": {k: filters.get(k) for k in ("frame_shape", "frame_color", "frame_material", "frame_type", "frame_size") if filters.get(k)},
+        "hard_filters": {k: filters.get(k) for k in ("frame_shape", "frame_color", "frame_material", "frame_type", "frame_size", "gender") if filters.get(k)},
+        "relaxed_dropped": dropped,
     }, {
         "count": len(ranked), "in_stock_pool": sum(1 for r in pool if r["atp_qty"] > 0),
         "top": [{"sku_id": r["sku_id"], "score": r.get("_match_score"),

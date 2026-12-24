@@ -21,6 +21,7 @@ from datetime import date, timedelta
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+os.environ["EVAL_SCOPE"] = "1"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -81,12 +82,17 @@ def tools(sid):
     return [r["tool"] for r in trace_rows(sid)]
 
 
+EVAL_SESSIONS = "select session_id from sessions where user_ref = 'eval'"
+
+
 def carts():
-    return db.query("select * from carts order by created_at")
+    return db.query(f"select * from carts where session_id in ({EVAL_SESSIONS}) "
+                    "order by created_at")
 
 
 def cart_count():
-    return db.one("select count(*)::int c from carts")["c"]
+    return db.one(f"select count(*)::int c from carts "
+                  f"where session_id in ({EVAL_SESSIONS})")["c"]
 
 
 def session_state(sid):
@@ -836,11 +842,15 @@ def e20(ev):
           f"11th onward rate limited 429 (got {codes[10:]})")
     ev.ck(1, (last.get("error") or {}).get("code") == "RATE_LIMITED",
           f"actionable error envelope ({last.get('error')})")
-    tr = db.query("select * from trace_logs where rate_limited = true")
+    tr = db.query(
+        "select * from trace_logs where rate_limited = true and "
+        "(session_id is null or session_id in (" + EVAL_SESSIONS + "))")
     ev.ck(4, len(tr) >= 1, f"trace row rate_limited=true (n={len(tr)})")
     ev.ck(4, all((r["llm_calls"] or 0) == 0 and (r["cost_paise"] or 0) == 0 for r in tr),
           "no LLM calls / cost on limited requests")
-    llm_rows = db.one("select count(*)::int c from trace_logs where tool = 'intent_llm'")["c"]
+    llm_rows = db.one(
+        "select count(*)::int c from trace_logs where tool = 'intent_llm' "
+        "and session_id in (" + EVAL_SESSIONS + ")")["c"]
     ev.ck(3, llm_rows == 0, f"no LLM invoked across rate-limit burst ({llm_rows})")
 
 
@@ -1110,7 +1120,8 @@ def snapshot_traces(limit_steps=6):
     """All trace rows since the eval's reset belong to this eval."""
     rows = db.query(
         "select step, tool, request, response, ms, tokens, cost_paise, "
-        "guard_verdict, llm_calls, rate_limited from trace_logs order by id")
+        "guard_verdict, llm_calls, rate_limited from trace_logs "
+        "where session_id in (" + EVAL_SESSIONS + ") order by id")
     tools = {}
     for r in rows:
         t = r.get("tool") or "?"

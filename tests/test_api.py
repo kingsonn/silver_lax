@@ -1,4 +1,5 @@
 """API tests against a real seeded database (local Postgres)."""
+import json
 import uuid
 
 import httpx
@@ -550,11 +551,16 @@ def test_typed_plan_browse_replaces_search_filters():
             "shapes": ["rectangle"], "colors": ["black"]}
     plan = models.compile_plan("I want Aviator type shape", slots, prev)
     assert plan.act == "BROWSE"
-    assert plan.scope_op == "REPLACE_SEARCH"
+    assert plan.scope_op == "NARROW_SEARCH"
     assert plan.search_patch.get("frame_shape") == ["aviator"]
     new_state = models.reduce_state(prev, plan)
-    assert new_state["search_filters"] == {"frame_shape": ["aviator"]}
-    assert "colors" not in new_state and "shapes" in new_state
+    # Sticky facet stack: naming shape replaces only shape, colour stays active.
+    assert new_state["search_filters"] == {
+        "frame_shape": ["aviator"],
+        "frame_color": ["black"],
+        "facets": {"colors": ["black"], "shapes": ["aviator"]},
+    }
+    assert new_state["colors"] == ["black"] and new_state["shapes"] == ["aviator"]
     assert new_state["user_facts"]["pincode"] == "560001"
 
     sid = _eval_chat("I want black rectangle frames")["session_id"]
@@ -563,10 +569,10 @@ def test_typed_plan_browse_replaces_search_filters():
     assert card.get("card_type") == "explore", card
     assert not card.get("missing")
     assert r1.get("turn_plan", {}).get("act") == "BROWSE"
-    assert r1.get("turn_plan", {}).get("scope_op") == "REPLACE_SEARCH"
+    assert r1.get("turn_plan", {}).get("scope_op") == "NARROW_SEARCH"
     opts = card.get("options") or []
     assert opts and all("aviator" in (o.get("frame_shape") or "").lower() for o in opts)
-    assert "frame_color" not in (card.get("applied_filters") or {})
+    assert "frame_color" in (card.get("applied_filters") or {})
     assert card.get("top_10_skus") and card.get("suggested_sku_id") == opts[0]["sku_id"]
 
     sid2 = _eval_chat("hi")["session_id"]
@@ -688,7 +694,10 @@ def test_turn_compiler_wedding_calls_llm_clears_stale_and_explores(monkeypatch):
 
     st = _state_of(sid)
     filters = st.get("search_filters") or {}
-    assert filters == {"ontology": {"occasion_nodes": ["wedding_festive"]}}
+    assert filters == {
+        "ontology": {"occasion_nodes": ["wedding_festive"]},
+        "facets": {"occasions": ["wedding_festive"]},
+    }
 
 
 def test_turn_compiler_harry_potter_round_wire_and_alias_resolution(monkeypatch):
@@ -1200,3 +1209,178 @@ def test_context_patch_waits_for_writer_and_keeps_pincode():
     assert st.get("pincode") == "110001", st
     assert st.get("selected_sku") == sku, st
     assert (st.get("appearance") or {}).get("face_shape") == "round", st
+
+
+def test_chat_stream_emits_text_deltas_before_card():
+    with c.stream("POST", "/chat/stream", headers=EVAL,
+                  json={"message": "show me round frames"}) as r:
+        assert r.status_code == 200
+        lines = [ln[6:] for ln in r.iter_lines() if ln.startswith("data: ")]
+    events = [json.loads(ln) for ln in lines]
+    deltas = [e.get("delta", "") for e in events if e.get("type") == "text"]
+    cards = [i for i, e in enumerate(events) if e.get("type") == "card"]
+    assert len(deltas) >= 2
+    assert len(cards) == 1
+    card = events[cards[0]]["payload"]["card"]
+    lead = card.get("question") or card.get("summary") or ""
+    assert "".join(deltas) == lead
+    last_text = max(i for i, e in enumerate(events) if e.get("type") == "text")
+    assert last_text < cards[0]
+
+
+def _compile_stack(messages, start=None):
+    import app.intent as intent
+    import app.models as models
+    state = start or {}
+    plans = []
+    for msg in messages:
+        plan = models.compile_plan(msg, intent.parse(msg), state)
+        state = models.reduce_state(state, plan)
+        plans.append(plan)
+    return plans, state
+
+
+def test_facet_stack_party_then_red_frames_keeps_other_facets():
+    import app.agent as agent
+    plans, st = _compile_stack([
+        "show me something to wear at a party",
+        "show me red frames",
+        "make it round",
+        "show me blue frames",
+    ])
+    facets = st["search_filters"]["facets"]
+    assert facets["occasions"] == ["party_nightout"]
+    assert facets["colors"] == ["blue"]
+    assert facets["shapes"] == ["round"]
+    assert plans[1].scope_op == "NARROW_SEARCH"
+    cons = agent._active_constraints(st)
+    assert cons.get("occasions") == ["party_nightout"]
+    assert cons.get("colors") == ["blue"]
+    assert cons.get("shapes") == ["round"]
+
+    _, st = _compile_stack(["remove the party occasion"], st)
+    facets = st["search_filters"]["facets"]
+    assert "occasions" not in facets
+    assert facets["colors"] == ["blue"] and facets["shapes"] == ["round"]
+
+    _, st = _compile_stack(["only round frames"], st)
+    facets = st["search_filters"]["facets"]
+    assert facets == {"shapes": ["round"]}
+
+
+def test_facet_chip_removal_messages_clear_only_named_dimension():
+    base = {"search_filters": {"facets": {
+        "colors": ["red", "blue"], "shapes": ["round"], "rims": ["Rimless"],
+        "materials": ["Metal"], "sizes": ["Medium"],
+        "occasions": ["party_nightout"], "vibes": ["bold_statement"],
+        "archetypes": ["clark_kent"],
+    }}}
+    cases = [
+        ("remove the Blue frame filter", "colors", ["red"]),
+        ("remove the red frame filter", "colors", ["blue"]),
+        ("remove the round shape filter", "shapes", None),
+        ("remove the Rimless filter", "rims", None),
+        ("remove the Metal filter", "materials", None),
+        ("remove the Medium size filter", "sizes", None),
+        ("remove the Party Nightout occasion", "occasions", None),
+        ("remove the Bold Statement vibe", "vibes", None),
+        ("remove the Clark Kent look", "archetypes", None),
+    ]
+    for msg, dim, want in cases:
+        _, st = _compile_stack([msg], base)
+        facets = st["search_filters"]["facets"]
+        assert facets.get(dim) == want or (want is None and not facets.get(dim)), (
+            msg, dim, facets)
+        for other, values in base["search_filters"]["facets"].items():
+            if other == dim:
+                continue
+            assert facets.get(other) == values, (msg, other, facets)
+
+
+def test_ontology_expanded_nodes_match_catalog_and_avoid_rules():
+    import app.style_graph as sg
+    from app import ontology_data as od
+
+    assert len(od.OCCASION_NODES) >= 30
+    assert len(od.VIBE_NODES) >= 20
+    assert len(od.ARCHETYPES) >= 25
+    assert len(od.AVOID_RULES) >= 13
+
+    vocab = sg.load_vocab()
+    reserved = {w.lower() for w in vocab["shapes"] + vocab["colors"]}
+    for node_id, spec in list(od.OCCASION_NODES.items()) + list(od.VIBE_NODES.items()):
+        assert str(node_id).lower() not in reserved, node_id
+
+    pool = [dict(r, atp_qty=1) for r in skills_rows()]
+    for kind, nodes in (("occasion_nodes", od.OCCASION_NODES),
+                        ("vibe_nodes", od.VIBE_NODES),
+                        ("archetype_nodes", od.ARCHETYPES)):
+        for node_id in nodes:
+            vec = sg.resolve_ontology({kind: [node_id]})
+            ranked = sg.rank_rows(pool, vec, {}, require_in_stock=True, limit=300)
+            hits = [r for r in ranked if (r.get("_match_score") or 0) > 0]
+            assert len(hits) >= 3, (kind, node_id, len(hits))
+
+    black_rule = sg.resolve_ontology({}, ["not_black"])["avoid_rules"]
+    round_rule = sg.resolve_ontology({}, ["not_round"])["avoid_rules"]
+    black_row = {"frame_color": "Black", "frame_shape": "Rectangle",
+                 "color_family": "black", "rim_thickness_mm": 3.0}
+    round_row = {"frame_color": "Gold", "frame_shape": "Round",
+                 "color_family": "gold", "rim_thickness_mm": 3.0}
+    assert sg.apply_avoid_rules(black_row, black_rule)[0] is False
+    assert sg.apply_avoid_rules(round_row, black_rule)[0] is True
+    assert sg.apply_avoid_rules(round_row, round_rule)[0] is False
+    assert sg.apply_avoid_rules(black_row, round_rule)[0] is True
+
+
+def skills_rows():
+    import app.skills as skills
+    return skills.load_ontology_rows()
+
+
+def test_semantic_search_relaxes_zero_result_filters():
+    import app.skills as skills
+    filters = {
+        "frame_shape": ["aviator"],
+        "frame_color": ["black gold"],
+        "facets": {"shapes": ["aviator"], "colors": ["black gold"]},
+    }
+    relax = {}
+    res = skills.semantic_search(filters, skills.Trace(), relax=relax, limit=5)
+    assert res, "relaxation should still return frames"
+    assert relax.get("dropped"), relax
+    assert "shape" in relax["dropped"]
+
+def test_eval_reset_keeps_live_session_and_pin_flow(monkeypatch):
+    sku = _mirror_sku()
+    ctx = {
+        "selected_sku": sku,
+        "appearance": {"face_shape": "oval", "complexion": "medium", "frame_size": "medium"},
+    }
+    r1 = _eval_chat("Order the frame I'm wearing", context=ctx)
+    sid = r1["session_id"]
+    c1 = r1.get("card") or {}
+    assert c1.get("type") == "clarify", r1
+    assert "pincode" in (c1.get("missing") or [])
+    assert db.one("select user_ref from sessions where session_id::text=%s", [sid])["user_ref"] == "ui"
+
+    monkeypatch.setenv("EVAL_SCOPE", "1")
+    r_eval = c.post("/chat", json={"message": "hi"}, headers=EVAL)
+    assert r_eval.status_code == 200
+    eval_sid = r_eval.json()["session_id"]
+    assert db.one("select user_ref from sessions where session_id::text=%s", [eval_sid])["user_ref"] == "eval"
+    monkeypatch.delenv("EVAL_SCOPE")
+
+    assert c.post("/eval/reset?reseed=0", headers=EVAL).status_code == 200
+
+    assert db.one("select count(*)::int c from sessions where session_id::text=%s", [eval_sid])["c"] == 0
+    assert db.one("select count(*)::int c from sessions where session_id::text=%s", [sid])["c"] == 1
+    assert _state_of(sid).get("awaiting") == "details"
+
+    r2 = _eval_chat("PIN 110001", sid, context=ctx)
+    c2 = r2.get("card") or {}
+    assert r2.get("session_id") == sid
+    assert c2.get("type") == "clarify", r2
+    assert "pincode" not in (c2.get("missing") or [])
+    assert "Catalog-grounded" not in (r2.get("message") or "")
+    assert _state_of(sid).get("pincode") == "110001"

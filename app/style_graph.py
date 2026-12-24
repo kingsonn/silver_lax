@@ -40,6 +40,17 @@ _FALLBACK_VOCAB = {
 _VOCAB_CACHE: dict[str, Any] = {"at": 0.0, "data": None}
 _VOCAB_TTL_S = 600.0
 
+LENS_LABELS = {
+    "BLUE_CUT": "Blue-cut lens",
+    "ZERO_POWER": "Zero-power lens",
+    "SINGLE_VISION": "Single-vision lens",
+    "SINGLE_VISION_BLUE_CUT": "Single-vision blue-cut lens",
+    "BIFOCAL": "Bifocal lens",
+    "PROGRESSIVE": "Progressive lens",
+    "ANTI_GLARE": "Anti-glare coating",
+    "PHOTOCHROMIC": "Photochromic lens",
+}
+
 
 def _shape_key(s: str) -> str:
     return re.sub(r"\s+", "-", (s or "").strip().lower())
@@ -445,384 +456,19 @@ def row_bridge(row: dict) -> float | None:
 #       price_bias (0..1, higher = prefer cheaper), style_terms (lexical),
 #       internal_avoids, lens_addon, summary
 # ---------------------------------------------------------------------------
-OCCASION_NODES: dict[str, dict] = {
-    "wedding_festive": {
-        "shapes": {"cat-eye": 0.55, "oval": 0.45, "round": 0.35, "geometric": 0.35,
-                   "rectangle": 0.25, "aviator": 0.2, "square": 0.2},
-        "colors": {"gold": 0.9, "pink": 0.55, "red": 0.45, "brown": 0.4,
-                   "silver": 0.35, "transparent": 0.25, "tortoise": 0.3},
-        "materials": {"metal": 0.55, "titanium": 0.5, "acetate": 0.4,
-                      "stainless steel": 0.4},
-        "rim_types": {"full rim": 0.5, "half rim": 0.35, "rimless": 0.2},
-        "finish": {"polished_metallic": 0.7, "glossy": 0.4, "matte": 0.15},
-        "pastel": (0.25, 0.95),
-        "rim_thickness": (0.8, 3.4),
-        "aspect": (1.05, 1.5),
-        "style_terms": ["festive", "wedding", "party", "gold", "embellished", "classic"],
-        "summary": "Wedding & festive: polished warm metals, golds and graceful shapes",
-    },
-    "office_boardroom": {
-        "shapes": {"rectangle": 0.85, "square": 0.55, "geometric": 0.45, "oval": 0.3},
-        "colors": {"black": 0.85, "grey": 0.65, "gold": 0.3, "silver": 0.45,
-                   "brown": 0.4, "tortoise": 0.3, "blue": 0.2},
-        "materials": {"metal": 0.55, "titanium": 0.55, "acetate": 0.4,
-                      "stainless steel": 0.45},
-        "rim_types": {"full rim": 0.55, "half rim": 0.4, "rimless": 0.25},
-        "finish": {"matte": 0.45, "polished_metallic": 0.45, "glossy": 0.25},
-        "shape_superellipse": (2.6, 4.6),
-        "rim_thickness": (0.8, 3.2),
-        "style_terms": ["office", "formal", "boardroom", "work", "professional", "minimal"],
-        "internal_avoids": ["not_chunky", "not_flashy", "not_kiddish"],
-        "summary": "Office & boardroom: clean structured shapes in black, gunmetal or metal",
-    },
-    "daily_casual": {
-        "shapes": {"rectangle": 0.55, "round": 0.5, "square": 0.45, "oval": 0.35,
-                   "clubmaster": 0.45, "aviator": 0.35, "cat-eye": 0.25},
-        "colors": {"black": 0.5, "transparent": 0.5, "tortoise": 0.55, "brown": 0.45,
-                   "blue": 0.35, "grey": 0.35},
-        "materials": {"acetate": 0.5, "tr90": 0.4, "metal": 0.35},
-        "rim_types": {"full rim": 0.5, "half rim": 0.4, "rimless": 0.3},
-        "rim_thickness": (0.8, 3.6),
-        "price_bias": 0.45,
-        "style_terms": ["casual", "everyday", "daily", "versatile", "easy"],
-        "summary": "Daily casual: easy neutral frames for every day",
-    },
-    "date_night": {
-        "shapes": {"cat-eye": 0.6, "oval": 0.45, "round": 0.4, "geometric": 0.4},
-        "colors": {"gold": 0.55, "black": 0.45, "brown": 0.4, "tortoise": 0.4,
-                   "pink": 0.45, "red": 0.35, "transparent": 0.3},
-        "materials": {"metal": 0.45, "acetate": 0.45, "titanium": 0.4},
-        "finish": {"glossy": 0.45, "polished_metallic": 0.45, "matte": 0.2},
-        "rim_thickness": (0.6, 3.0),
-        "aspect": (1.1, 1.5),
-        "style_terms": ["date", "evening", "dinner", "night out", "glam"],
-        "summary": "Date night: sleek shapes with a refined gloss or metallic finish",
-    },
-    "college_study": {
-        "shapes": {"round": 0.55, "rectangle": 0.5, "square": 0.4, "oval": 0.35},
-        "colors": {"black": 0.5, "transparent": 0.55, "blue": 0.35, "brown": 0.4,
-                   "grey": 0.3, "tortoise": 0.35},
-        "materials": {"tr90": 0.45, "acetate": 0.45, "metal": 0.35},
-        "rim_thickness": (0.6, 3.2),
-        "price_bias": 0.75,
-        "lens_addon": "blue_cut",
-        "style_terms": ["college", "student", "study", "campus", "school", "reading"],
-        "summary": "College & study: light budget-friendly frames, blue-cut friendly",
-    },
-    "travel_outdoor": {
-        "shapes": {"aviator": 0.75, "rectangle": 0.45, "round": 0.35, "square": 0.35},
-        "colors": {"brown": 0.55, "grey": 0.45, "black": 0.4, "blue": 0.35,
-                   "green": 0.3},
-        "materials": {"titanium": 0.55, "metal": 0.45, "tr90": 0.35},
-        "rim_types": {"full rim": 0.45, "half rim": 0.4, "rimless": 0.3},
-        "rim_thickness": (0.4, 2.6),
-        "style_terms": ["travel", "outdoor", "trip", "vacation", "holiday", "beach"],
-        "summary": "Travel & outdoors: slim, sturdy frames in earthy neutral tones",
-    },
-    "gym_active": {
-        "shapes": {"rectangle": 0.45, "round": 0.4, "oval": 0.45, "aviator": 0.35},
-        "colors": {"black": 0.5, "blue": 0.4, "grey": 0.35, "transparent": 0.3},
-        "materials": {"tr90": 0.95, "ultem": 0.85, "polycarbonate": 0.85,
-                      "non-metal": 0.6, "acetate": 0.15},
-        "rim_thickness": (0.6, 3.2),
-        "style_terms": ["gym", "workout", "sports", "sport", "active", "running",
-                        "cycling", "cricket", "training"],
-        "summary": "Gym & active: flexible TR90 / Ultem builds that stay put",
-    },
-}
+from app import ontology_data as _od  # noqa: E402
 
-VIBE_NODES: dict[str, dict] = {
-    "minimal_quiet_luxury": {
-        "shapes": {"round": 0.45, "oval": 0.45, "rectangle": 0.4, "geometric": 0.3},
-        "colors": {"gold": 0.55, "silver": 0.55, "grey": 0.45, "black": 0.4,
-                   "transparent": 0.35, "brown": 0.3, "tortoise": 0.3},
-        "materials": {"titanium": 0.55, "metal": 0.45, "acetate": 0.35},
-        "rim_thickness": (0.3, 2.3),
-        "alpha": (0.4, 1.0),
-        "finish": {"matte": 0.45, "polished_metallic": 0.4, "glossy": 0.2},
-        "pastel": (0.25, 0.95),
-        "style_terms": ["minimal", "minimalist", "understated", "subtle", "quiet",
-                        "luxury", "sleek", "simple"],
-        "internal_avoids": ["not_chunky", "not_flashy"],
-        "summary": "Quiet luxury: slim profiles in understated metals and neutrals",
-    },
-    "bold_statement": {
-        "shapes": {"geometric": 0.65, "cat-eye": 0.6, "square": 0.5, "aviator": 0.4},
-        "colors": {"red": 0.55, "black": 0.5, "pink": 0.45, "blue": 0.4,
-                   "gold": 0.4, "orange": 0.45, "purple": 0.45},
-        "rim_types": {"full rim": 0.65, "half rim": 0.25, "rimless": 0.05},
-        "rim_thickness": (2.0, 6.0),
-        "finish": {"glossy": 0.5, "polished_metallic": 0.4},
-        "style_terms": ["bold", "statement", "loud", "dramatic", "eye-catching",
-                        "striking", "stand out"],
-        "summary": "Bold statement: thicker rims and confident colours",
-    },
-    "intellectual_startup_founder": {
-        "shapes": {"rectangle": 0.55, "round": 0.5, "geometric": 0.4, "square": 0.3},
-        "colors": {"black": 0.75, "tortoise": 0.55, "grey": 0.4,
-                   "transparent": 0.4, "brown": 0.3},
-        "materials": {"acetate": 0.55, "titanium": 0.45, "metal": 0.3},
-        "rim_thickness": (0.8, 3.1),
-        "finish": {"matte": 0.45, "glossy": 0.35, "polished_metallic": 0.25},
-        "style_terms": ["founder", "startup", "intellectual", "nerdy", "geek",
-                        "professor", "consultant", "smart"],
-        "summary": "Founder energy: thin acetate or titanium rectangles and rounds in quiet neutrals",
-    },
-    "retro_vintage": {
-        "shapes": {"clubmaster": 0.9, "round": 0.6, "oval": 0.45, "aviator": 0.45,
-                   "square": 0.3},
-        "colors": {"tortoise": 0.9, "brown": 0.65, "gold": 0.45, "black": 0.3},
-        "materials": {"acetate": 0.55, "metal": 0.4},
-        "rim_types": {"full rim": 0.5, "half rim": 0.45, "rimless": 0.1},
-        "rim_thickness": (1.2, 4.0),
-        "style_terms": ["retro", "vintage", "classic", "old school", "heritage",
-                        "70s", "80s", "tortoise", "browline"],
-        "summary": "Retro vintage: tortoise and browline clubmasters with warm tones",
-    },
-    "soft_approachable": {
-        "shapes": {"round": 0.7, "oval": 0.65, "cat-eye": 0.35, "aviator": 0.25},
-        "colors": {"pink": 0.65, "tortoise": 0.45, "brown": 0.4,
-                   "transparent": 0.55, "blue": 0.35, "gold": 0.3},
-        "rim_thickness": (0.6, 2.9),
-        "alpha": (0.35, 1.0),
-        "pastel": (0.45, 1.0),
-        "finish": {"glossy": 0.4, "matte": 0.3, "polished_metallic": 0.25},
-        "style_terms": ["soft", "approachable", "friendly", "gentle", "cute",
-                        "pretty", "pastel", "sweet"],
-        "summary": "Soft and approachable: rounded shapes in pastel and translucent tones",
-    },
-    "sharp_executive": {
-        "shapes": {"rectangle": 0.9, "square": 0.65, "cat-eye": 0.35},
-        "colors": {"black": 0.85, "grey": 0.65, "gold": 0.35, "silver": 0.45,
-                   "brown": 0.3},
-        "materials": {"metal": 0.6, "titanium": 0.6, "acetate": 0.5},
-        "rim_types": {"full rim": 0.55, "half rim": 0.35, "rimless": 0.2},
-        "rim_thickness": (1.0, 3.4),
-        "shape_superellipse": (2.8, 4.7),
-        "style_terms": ["sharp", "executive", "boss", "ceo", "power", "authority",
-                        "confident"],
-        "internal_avoids": ["not_kiddish"],
-        "summary": "Sharp executive: structured rectangles in black, gunmetal and metal",
-    },
-    "harry_potter_round_wire": {
-        "shapes": {"round": 1.0, "oval": 0.45, "geometric": 0.15},
-        "colors": {"black": 0.6, "silver": 0.45, "gold": 0.35, "brown": 0.35,
-                   "grey": 0.35},
-        "materials": {"wire": 0.95, "metal": 0.75, "titanium": 0.65,
-                      "stainless steel": 0.45, "acetate": 0.1},
-        "rim_types": {"full rim": 0.6, "half rim": 0.15, "rimless": 0.2},
-        "rim_thickness": (0.1, 1.7),
-        "shape_superellipse": (1.5, 2.15),
-        "aspect": (1.0, 1.25),
-        "finish": {"polished_metallic": 0.5, "matte": 0.25, "glossy": 0.15},
-        "style_terms": ["round", "wire", "thin", "harry potter", "wizard", "round wire"],
-        "summary": "Harry Potter look: thin round wire frames",
-    },
-    "trendy_editorial": {
-        "shapes": {"geometric": 0.65, "oval": 0.5, "cat-eye": 0.5, "square": 0.4,
-                   "round": 0.3},
-        "colors": {"transparent": 0.65, "silver": 0.4, "gold": 0.4, "pink": 0.35,
-                   "blue": 0.3},
-        "rim_thickness": (0.4, 2.6),
-        "alpha": (0.3, 0.9),
-        "finish": {"glossy": 0.55, "polished_metallic": 0.35},
-        "style_terms": ["trendy", "editorial", "fashion", "fashionable",
-                        "instagram", "aesthetic", "sculptural", "geometric"],
-        "summary": "Trendy editorial: sculptural geometric and translucent frames",
-    },
-}
+OCCASION_NODES: dict[str, dict] = _od.OCCASION_NODES
+VIBE_NODES: dict[str, dict] = _od.VIBE_NODES
+FUNCTIONAL_NODES: dict[str, dict] = _od.FUNCTIONAL_NODES
+AVOID_RULES: dict[str, dict] = _od.AVOID_RULES
+ARCHETYPES: dict[str, dict] = _od.ARCHETYPES
 
-FUNCTIONAL_NODES: dict[str, dict] = {
-    "less_eye_strain": {
-        "colors": {"transparent": 0.3, "brown": 0.3, "black": 0.25, "tortoise": 0.3},
-        "finish": {"matte": 0.55, "glossy": 0.2, "polished_metallic": 0.15},
-        "materials": {"tr90": 0.45, "ultem": 0.4, "titanium": 0.4, "acetate": 0.3},
-        "rim_thickness": (0.4, 2.8),
-        "weight": (10.0, 21.0),
-        "lens_addon": "blue_cut",
-        "style_terms": ["eye strain", "tired eyes", "eye fatigue", "comfortable"],
-        "summary": "Less eye strain: lightweight fit and blue-cut lens suggestion",
-    },
-    "no_dark_circles_concealing": {
-        "shapes": {"rectangle": 0.5, "square": 0.45, "oval": 0.45, "clubmaster": 0.5,
-                   "round": 0.25, "cat-eye": 0.35},
-        "colors": {"tortoise": 0.45, "black": 0.45, "brown": 0.45, "transparent": 0.25},
-        "rim_types": {"full rim": 0.7, "half rim": 0.45, "rimless": 0.0},
-        "rim_thickness": (1.2, 3.4),
-        "aspect": (0.95, 1.6),
-        "style_terms": ["dark circles", "under-eye", "conceal", "browline"],
-        "internal_avoids": ["not_rimless"],
-        "summary": "Hide dark circles: taller lenses and a visible top rim to frame the eye area",
-    },
-    "all_day_screen_comfort": {
-        "finish": {"matte": 0.55, "glossy": 0.2, "polished_metallic": 0.15},
-        "rim_thickness": (0.4, 2.6),
-        "weight": (10.0, 21.0),
-        "materials": {"tr90": 0.45, "ultem": 0.4, "titanium": 0.45, "acetate": 0.3},
-        "lens_addon": "blue_cut",
-        "style_terms": ["screen", "laptop", "computer", "monitor", "all day", "wfh"],
-        "summary": "All-day screen comfort: light matte frames with a blue-cut lens suggestion",
-    },
-    "high_power_friendly": {
-        "shapes": {"rectangle": 0.55, "square": 0.5, "round": 0.45, "oval": 0.35},
-        "rim_types": {"full rim": 0.85, "half rim": 0.2, "rimless": 0.0},
-        "rim_thickness": (1.2, 4.2),
-        "frame_width": (108.0, 139.0),
-        "style_terms": ["high power", "high prescription", "thick lenses", "high minus"],
-        "internal_avoids": ["not_rimless", "not_oversized"],
-        "summary": "High power friendly: full-rim frames with compact widths to keep lens edges thin",
-    },
-    "driving_glare_reduction": {
-        "shapes": {"rectangle": 0.5, "square": 0.45, "aviator": 0.45, "round": 0.25},
-        "colors": {"brown": 0.55, "grey": 0.5, "black": 0.35},
-        "finish": {"matte": 0.4, "glossy": 0.3, "polished_metallic": 0.25},
-        "lens_addon": "anti_glare",
-        "style_terms": ["driving", "drive", "glare", "headlights", "night drive"],
-        "summary": "Driving glare: anti-glare lens suggestion with neutral frames",
-    },
-    "low_bridge_no_slip": {
-        "shapes": {"round": 0.45, "rectangle": 0.45, "aviator": 0.35, "oval": 0.35},
-        "materials": {"tr90": 0.55, "ultem": 0.5, "acetate": 0.45,
-                      "polycarbonate": 0.35},
-        "bridge": (15.0, 23.0),
-        "rim_thickness": (0.6, 3.2),
-        "style_terms": ["low bridge", "no slip", "non-slip", "slides down", "flat nose"],
-        "summary": "Low bridge, no slip: wider bridge fit in snug acetate or TR90",
-    },
-    "backup_budget_pair": {
-        "materials": {"tr90": 0.45, "polycarbonate": 0.45, "acetate": 0.35},
-        "rim_thickness": (0.6, 3.2),
-        "price_bias": 1.0,
-        "style_terms": ["backup", "second pair", "spare", "budget", "affordable", "cheap"],
-        "summary": "Backup pair: affordable, easy-wear frames",
-    },
-}
-
-# Pop-culture aliases resolve to concrete trait targets over the same axes
+# Archetype specs keyed by node id, without title/triggers metadata, so
+# _parts_for_node can resolve archetype ids directly.
 ALIASES: dict[str, dict] = {
-    "harry potter": {
-        "nodes": ["harry_potter_round_wire"],
-        "shapes": {"round": 1.0, "oval": 0.35},
-        "materials": {"wire": 0.95, "metal": 0.8, "titanium": 0.6},
-        "rim_thickness": (0.1, 1.7),
-        "shape_superellipse": (1.5, 2.15),
-        "colors": {"black": 0.6, "silver": 0.45, "gold": 0.35},
-        "summary": "Harry Potter look: thin round wire frames",
-    },
-    "clark kent": {
-        "shapes": {"rectangle": 1.0, "square": 0.4},
-        "colors": {"black": 1.0},
-        "rim_types": {"full rim": 0.85, "half rim": 0.1},
-        "rim_thickness": (1.6, 4.2),
-        "shape_superellipse": (3.2, 4.9),
-        "aspect": (1.25, 1.6),
-        "summary": "Clark Kent look: bold black rectangular frames",
-    },
-    "steve jobs": {
-        "shapes": {"round": 0.85, "oval": 0.55},
-        "colors": {"silver": 0.6, "grey": 0.5, "transparent": 0.4, "black": 0.3},
-        "materials": {"wire": 0.7, "titanium": 0.8, "metal": 0.5},
-        "rim_types": {"rimless": 1.0, "half rim": 0.1},
-        "rim_thickness": (0.05, 1.3),
-        "shape_superellipse": (1.6, 2.4),
-        "finish": {"polished_metallic": 0.45, "matte": 0.35},
-        "summary": "Steve Jobs look: rimless ultra-minimal round frames in titanium tones",
-    },
-    "vintage librarian": {
-        "nodes": ["retro_vintage"],
-        "shapes": {"clubmaster": 0.95, "round": 0.5, "oval": 0.3},
-        "colors": {"tortoise": 1.0, "brown": 0.7},
-        "rim_types": {"half rim": 0.55, "full rim": 0.4},
-        "rim_thickness": (1.4, 4.0),
-        "shape_superellipse": (2.2, 3.6),
-        "summary": "Vintage librarian: tortoise browline / clubmaster frames",
-    },
-    "wizard": {"nodes": ["harry potter"]},
-    "superman": {"nodes": ["clark kent"]},
-    "librarian": {"nodes": ["vintage librarian"]},
-    "barbie girl": {
-        "shapes": {"oval": 0.7, "cat eye": 0.65, "round": 0.35},
-        "colors": {"pink": 1.0, "transparent": 0.45, "red": 0.25},
-        "materials": {"acetate": 0.55, "tr90": 0.35},
-        "finish": {"glossy": 0.65, "matte": 0.15},
-        "summary": "Barbie-inspired look: glossy playful pink frames in oval or cat-eye shapes",
-    },
-    "john wick": {
-        "shapes": {"square": 0.7, "rectangle": 0.85, "oval": 0.3},
-        "colors": {"black": 1.0},
-        "rim_types": {"full rim": 0.9},
-        "rim_thickness": (1.4, 3.4),
-        "shape_superellipse": (3.4, 5.2),
-        "aspect": (1.15, 1.45),
-        "summary": "John Wick look: sharp all-black rectangular frames",
-    },
-    "k-pop idol": {
-        "shapes": {"cat eye": 0.5, "round": 0.5, "oval": 0.45, "geometric": 0.3},
-        "colors": {"transparent": 0.65, "silver": 0.45, "gold": 0.4, "black": 0.35},
-        "materials": {"titanium": 0.5, "metal": 0.45, "acetate": 0.4},
-        "rim_thickness": (0.6, 3.0),
-        "summary": "K-pop idol look: slim trendy metal or clear acetate frames",
-    },
-    "matrix": {
-        "shapes": {"oval": 0.6, "round": 0.5, "rectangle": 0.35},
-        "colors": {"black": 1.0},
-        "materials": {"metal": 0.6, "acetate": 0.4},
-        "rim_thickness": (0.5, 2.2),
-        "summary": "Matrix look: sleek slim all-black frames",
-    },
-}
-
-# Explicit avoid rules: hard exclusions + continuous penalties
-AVOID_RULES: dict[str, dict] = {
-    "not_chunky": {
-        "max_rim_thickness": 4.0, "hard_max_rim_thickness": 5.2,
-        "missing_geometry_penalty": 0.15, "penalty": 0.45,
-        "reason": "not chunky",
-    },
-    "not_bright_pink": {
-        "forbid_bright_pink": True, "bright_pink_pastel_below": 0.38,
-        "bright_pink_chroma_min": 26.0, "penalty": 0.85,
-        "reason": "not bright pink",
-    },
-    "not_completely_clear": {
-        "forbid_clear": True, "clear_pastel_below": 0.42,
-        "clear_chroma_below": 8.0, "penalty": 0.85,
-        "reason": "not completely clear",
-    },
-    "not_metal": {
-        "exclude_materials": ["metal", "stainless steel", "titanium", "wire"],
-        "reason": "not metal",
-    },
-    "not_heavy": {
-        "max_rim_thickness": 3.6, "hard_max_rim_thickness": 4.6,
-        "max_weight_grams": 23.5, "penalty": 0.55,
-        "reason": "not heavy",
-    },
-    "not_rimless": {
-        "exclude_rim_types": ["rimless"],
-        "reason": "not rimless",
-    },
-    "not_oversized": {
-        "exclude_sizes": ["wide", "extra wide"],
-        "max_frame_width_mm": 146.0, "penalty": 0.8,
-        "reason": "not oversized",
-    },
-    "not_kiddish": {
-        "playful_colors": ["pink", "orange", "yellow", "purple", "red"],
-        "playful_pastel_below": 0.34, "penalty": 0.5,
-        "reason": "not kiddish",
-    },
-    "not_flashy": {
-        "flashy_colors": ["gold", "red", "pink", "orange", "yellow", "purple"],
-        "flashy_min_chroma": 34.0, "flashy_chroma_weight": 0.45,
-        "reason": "not flashy",
-    },
-}
-
-
-LENS_LABELS = {
-    "blue_cut": "Blue-cut lenses (reduces screen glare)",
-    "anti_glare": "Anti-glare lenses (cuts headlight glare)",
+    _aid: {k: v for k, v in _spec.items() if k not in ("title", "triggers")}
+    for _aid, _spec in ARCHETYPES.items()
 }
 
 
@@ -833,7 +479,12 @@ def _norm_key(key: str) -> str:
 _OCCASION_BY_NORM = {_norm_key(k): k for k in OCCASION_NODES}
 _VIBE_BY_NORM = {_norm_key(k): k for k in VIBE_NODES}
 _FUNCTIONAL_BY_NORM = {_norm_key(k): k for k in FUNCTIONAL_NODES}
-_ALIAS_BY_NORM = {_norm_key(k): k for k in ALIASES}
+_ARCHETYPE_BY_NORM = {_norm_key(k): k for k in ARCHETYPES}
+for _aid, _spec in ARCHETYPES.items():
+    _ARCHETYPE_BY_NORM[_norm_key(_spec["title"])] = _aid
+    for _t in _spec.get("triggers") or []:
+        _ARCHETYPE_BY_NORM.setdefault(_norm_key(_t), _aid)
+_ALIAS_BY_NORM = dict(_ARCHETYPE_BY_NORM)
 
 
 def _parts_for_node(key: str, _seen: set | None = None) -> list[dict]:
@@ -956,7 +607,7 @@ def resolve_ontology(nodes: Any, explicit_avoids: list[str] | None = None) -> di
     occasion_nodes / vibe_nodes / functional_nodes lists."""
     if isinstance(nodes, dict):
         ids: list[str] = []
-        for k in ("occasion_nodes", "vibe_nodes", "functional_nodes"):
+        for k in ("occasion_nodes", "vibe_nodes", "archetype_nodes", "functional_nodes"):
             ids.extend([str(x) for x in (nodes.get(k) or [])])
     elif isinstance(nodes, str):
         ids = [nodes]
@@ -1040,122 +691,34 @@ def resolve_ontology(nodes: Any, explicit_avoids: list[str] | None = None) -> di
 # ---------------------------------------------------------------------------
 # Deterministic natural-language extraction (fallback / pre-fill for LLM)
 # ---------------------------------------------------------------------------
-_ALIAS_PATTERNS = [
-    ("harry potter", re.compile(r"\bharry[\s-]*potter\b|\bwizard(?:ry)?\b", re.I)),
-    ("clark kent", re.compile(r"\bclark[\s-]*kent\b|\bsuperman\b", re.I)),
-    ("steve jobs", re.compile(r"\bsteve[\s-]*jobs\b", re.I)),
-    ("vintage librarian", re.compile(r"\bvintage\s+librarian\b|\blibrarian\b", re.I)),
-    ("barbie girl", re.compile(r"\bbarbie(?:\s+girl)?\b", re.I)),
-    ("john wick", re.compile(r"\bjohn[\s-]*wick\b", re.I)),
-    ("k-pop idol", re.compile(r"\bk[\s-]*pop(?:\s+idol)?\b|\bkpop(?:\s+idol)?\b", re.I)),
-    ("matrix", re.compile(r"\b(the\s+)?matrix\b|\bneo\b", re.I)),
-]
+def _phrase_regex(phrase: str) -> str:
+    p = str(phrase or "").strip().lower()
+    prefix = p.endswith("*")
+    if prefix:
+        p = p[:-1]
+    body = r"[\s-]+".join(re.escape(part) for part in p.split())
+    return r"\b" + body + (r"\w*" if prefix else r"\b")
+
+
+def _compile_triggers(table: dict[str, list[str]]) -> dict[str, re.Pattern]:
+    return {
+        node: re.compile("|".join(_phrase_regex(p) for p in phrases), re.I)
+        for node, phrases in table.items() if phrases
+    }
+
+
+_OCCASION_PATTERNS = _compile_triggers(_od.OCCASION_TRIGGERS)
+_VIBE_PATTERNS = _compile_triggers(_od.VIBE_TRIGGERS)
+_FUNCTIONAL_PATTERNS = _compile_triggers(_od.FUNCTIONAL_TRIGGERS)
+_AVOID_PATTERNS = {rid: re.compile(src, re.I) for rid, src in _od.AVOID_PATTERNS.items()}
+_ARCHETYPE_PATTERNS = {
+    aid: re.compile("|".join(_phrase_regex(p) for p in spec.get("triggers") or []), re.I)
+    for aid, spec in ARCHETYPES.items() if spec.get("triggers")
+}
 _ALIAS_TO_NODE = {
-    "harry potter": "harry potter",
-    "wizard": "harry potter",
-    "clark kent": "clark kent",
-    "superman": "clark kent",
-    "steve jobs": "steve jobs",
-    "vintage librarian": "vintage librarian",
-    "librarian": "vintage librarian",
-    "barbie girl": "barbie girl",
-    "john wick": "john wick",
-    "k-pop idol": "k-pop idol",
-    "matrix": "matrix",
-}
-
-_OCCASION_PATTERNS = {
-    "wedding_festive": re.compile(
-        r"\b(wedding|shaadi|shadi|marriage|bride|groom|bridal|festive|festival|"
-        r"diwali|mehendi|sangeet|reception|engagement|celebrat\w*)\b", re.I),
-    "office_boardroom": re.compile(
-        r"\b(office|boardroom|board room|workplace|work|meeting|formal|corporate|"
-        r"interview|client|presentation)\b", re.I),
-    "daily_casual": re.compile(
-        r"\b(casual|everyday|every day|daily|day[-\s]to[-\s]day|errands?)\b", re.I),
-    "date_night": re.compile(
-        r"\b(date night|date|dinner|evening out|night out|romantic|clubbing|party)\b", re.I),
-    "college_study": re.compile(
-        r"\b(college|university|student|campus|study|studying|school|reading)\b", re.I),
-    "travel_outdoor": re.compile(
-        r"\b(travel|travelling|traveling|trip|vacation|holiday|outdoor|trek|"
-        r"hiking|beach|flight)\b", re.I),
-    "gym_active": re.compile(
-        r"\b(gym|workout|sports?|active|running|jogging|cycling|cricket|training|"
-        r"exercise|athletic)\b", re.I),
-}
-
-_VIBE_PATTERNS = {
-    "minimal_quiet_luxury": re.compile(
-        r"\b(minimal(?:ist)?|quiet luxury|understated|subtle|sleek|simple|"
-        r"clean look|luxur\w*)\b", re.I),
-    "bold_statement": re.compile(
-        r"\b(bold|statement|dramatic|eye[-\s]?catching|striking|stand out|"
-        r"loud|chunky look)\b", re.I),
-    "intellectual_startup_founder": re.compile(
-        r"\b(founder|startup|start-up|intellectual|nerdy|geeky|geek|professor|"
-        r"consultant|smart look|academic)\b", re.I),
-    "retro_vintage": re.compile(
-        r"\b(retro|vintage|old[-\s]school|classic look|heritage|70s|80s|"
-        r"browline)\b", re.I),
-    "soft_approachable": re.compile(
-        r"\b(soft|approachable|friendly|gentle|cute|pretty|sweet|pastel)\b", re.I),
-    "sharp_executive": re.compile(
-        r"\b(sharp|executive|boss|ceo|power look|authority|confident|"
-        r"business look)\b", re.I),
-    "trendy_editorial": re.compile(
-        r"\b(trendy|editorial|fashion(?:able)?|instagram(?:mable)?|aesthetic|"
-        r"sculptural|avant[-\s]?garde|high fashion)\b", re.I),
-}
-
-_FUNCTIONAL_PATTERNS = {
-    "less_eye_strain": re.compile(
-        r"\b(eye strain|eye fatigue|tired eyes|eyes? (?:hurt|pain|strain)|"
-        r"less strain|strain on (?:my |the )?eyes|strained eyes|eye comfort)\b", re.I),
-    "no_dark_circles_concealing": re.compile(
-        r"\b(dark circles?|under[-\s]?eye bags?|eye bags|hide bags|"
-        r"conceal\w*|tired[-\s]?looking)\b", re.I),
-    "all_day_screen_comfort": re.compile(
-        r"\b(screen|screens|laptop|computer|monitor|all[-\s]day|wfh|work from home|"
-        r"coding|zoom)\b", re.I),
-    "high_power_friendly": re.compile(
-        r"\b(high[-\s]?power(?:ed)?|high prescription|thick lenses|"
-        r"high minus|high myopia|strong number|high number)\b", re.I),
-    "driving_glare_reduction": re.compile(
-        r"\b(driving|drive|glare|headlights?|night drive|on the road)\b", re.I),
-    "low_bridge_no_slip": re.compile(
-        r"\b(low bridge|flat nose|small nose|no slip|non[-\s]?slip|slips? down|"
-        r"slides? down|doesn'?t slip|keeps slipping|bridges?)\b", re.I),
-    "backup_budget_pair": re.compile(
-        r"\b(backup|back-up|second pair|spare pair|extra pair|budget pair|"
-        r"cheap|affordable)\b", re.I),
-}
-
-_AVOID_PATTERNS = {
-    "not_chunky": re.compile(
-        r"\b(?:not|no|avoid|without|don'?t\s+(?:want|like))\s+(?:too\s+)?"
-        r"(?:chunky|bulky|thick\s+(?:rims?|frames?)|heavy\s+rims?)\b", re.I),
-    "not_bright_pink": re.compile(
-        r"\b(?:not|no|avoid|without)\s+(?:too\s+)?(?:bright|hot|loud|neon|vivid)\s+pink\b", re.I),
-    "not_completely_clear": re.compile(
-        r"\b(?:not|no|avoid|without)\s+(?:completely|fully|totally|too)\s+"
-        r"(?:clear|transparent|see[-\s]?through|sheer)\b"
-        r"|\b(?:not|no)\s+clear\s+(?:frames?|lenses?|plastic)\b", re.I),
-    "not_metal": re.compile(
-        r"\b(?:not|no|avoid|without|non)\s*[-\s]?(?:metal(?:lic)?|steel|titanium)\b", re.I),
-    "not_heavy": re.compile(
-        r"\b(?:not|no|avoid|without)\s+(?:too\s+)?(?:heavy|hefty|weighty)\b", re.I),
-    "not_rimless": re.compile(
-        r"\b(?:not|no|avoid|without)\s+rimless\b", re.I),
-    "not_oversized": re.compile(
-        r"\b(?:not|no|avoid|without)\s+(?:too\s+)?(?:oversized|over[-\s]?sized|"
-        r"large|big|huge|giant)\b", re.I),
-    "not_kiddish": re.compile(
-        r"\b(?:not|no|avoid|without)\s+(?:too\s+)?(?:kiddish|kiddie|childish|"
-        r"kid[-\s]?like|juvenile|playful)\b", re.I),
-    "not_flashy": re.compile(
-        r"\b(?:not|no|avoid|without)\s+(?:too\s+)?(?:flashy|blingy|bling|gaudy|"
-        r"loud|showy)\b", re.I),
+    _norm_key(t): aid
+    for aid, spec in ARCHETYPES.items()
+    for t in ([spec["title"]] + list(spec.get("triggers") or []))
 }
 
 _SHAPE_PATTERNS = [
@@ -1244,6 +807,7 @@ def extract_intent(message: str) -> dict:
     text = raw.lower()
     occ: list[str] = []
     vibes: list[str] = []
+    arch: list[str] = []
     funcs: list[str] = []
     avoids: list[str] = []
     continuous: dict[str, Any] = {}
@@ -1251,15 +815,13 @@ def extract_intent(message: str) -> dict:
     masked_spans: list[tuple[int, int]] = []
     alias_summaries: list[str] = []
 
-    for phrase, rx in _ALIAS_PATTERNS:
+    for aid, rx in _ARCHETYPE_PATTERNS.items():
         for m in rx.finditer(raw):
-            node = _ALIAS_TO_NODE.get(phrase, phrase)
-            if node in (OCCASION_NODES | VIBE_NODES | FUNCTIONAL_NODES):
-                if node not in vibes:
-                    vibes.append(node)
-            elif node not in vibes:
-                vibes.append(node)
-            alias_summaries.append(ALIASES.get(phrase, {}).get("summary", ""))
+            if aid not in arch:
+                arch.append(aid)
+            summary = ARCHETYPES.get(aid, {}).get("summary", "")
+            if summary and summary not in alias_summaries:
+                alias_summaries.append(summary)
             masked_spans.append((m.start(), m.end()))
 
     for node_id, rx in _OCCASION_PATTERNS.items():
@@ -1435,6 +997,8 @@ def extract_intent(message: str) -> dict:
         out["occasion_nodes"] = occ
     if vibes:
         out["vibe_nodes"] = vibes
+    if arch:
+        out["archetype_nodes"] = arch
     if funcs:
         out["functional_nodes"] = funcs
     if avoids:
@@ -1456,11 +1020,11 @@ def extract_intent(message: str) -> dict:
     for s in alias_summaries:
         if s and s not in summary_parts:
             summary_parts.append(s)
-    has_semantic = bool(occ or vibes or funcs or avoids or continuous)
+    has_semantic = bool(occ or vibes or arch or funcs or avoids or continuous)
     if has_semantic:
         vec = resolve_ontology(
             {"occasion_nodes": occ, "vibe_nodes": vibes,
-             "functional_nodes": funcs}, avoids)
+             "archetype_nodes": arch, "functional_nodes": funcs}, avoids)
         if vec.get("reason_summary") and "Catalog-grounded semantic match" not in vec["reason_summary"]:
             out["reply_summary"] = vec["reason_summary"]
         elif summary_parts:
@@ -1573,13 +1137,20 @@ def normalise_turn(raw: Any, vocab: dict | None = None) -> dict | None:
     out["occasion_nodes"] = list(dict.fromkeys(occ))
 
     vib = []
+    arch = []
     for n in _as_list(raw.get("vibe_nodes")):
         nk = _norm_key(n)
         if nk in _VIBE_BY_NORM:
             vib.append(_VIBE_BY_NORM[nk])
         elif nk in _ALIAS_BY_NORM:
-            vib.append(_ALIAS_BY_NORM[nk])
+            arch.append(_ALIAS_BY_NORM[nk])
     out["vibe_nodes"] = list(dict.fromkeys(vib))
+
+    for n in _as_list(raw.get("archetype_nodes")):
+        nk = _norm_key(n)
+        if nk in _ALIAS_BY_NORM:
+            arch.append(_ALIAS_BY_NORM[nk])
+    out["archetype_nodes"] = list(dict.fromkeys(arch))
 
     fun = []
     for n in _as_list(raw.get("functional_nodes")):
@@ -1828,6 +1399,15 @@ def apply_avoid_rules(row: dict, rules: list[dict]) -> tuple[bool, float]:
             if chroma is not None and chroma >= rule.get("flashy_min_chroma", 34.0):
                 if fam in set(rule.get("flashy_colors") or []):
                     penalty += rule.get("flashy_chroma_weight", 0.45)
+        excl_colors = {c.lower() for c in rule.get("exclude_colors") or []}
+        if excl_colors and fam in excl_colors:
+            return False, 1.0
+        excl_shapes = {s.lower() for s in rule.get("exclude_shapes") or []}
+        if excl_shapes and row_shape(row) in excl_shapes:
+            return False, 1.0
+        excl_class = {c.lower() for c in rule.get("exclude_classifications") or []}
+        if excl_class and str(row.get("classification") or "").lower() in excl_class:
+            return False, 1.0
     return True, penalty
 
 

@@ -223,11 +223,21 @@ def seed_customers(conn):
     return len(CUSTOMERS)
 
 
-def reset_eval_state(conn):
-    """Reset mutable state (carts, traces, sessions, stock, offers, lookups)
-    for repeatable eval runs without reloading the catalog."""
-    conn.execute("truncate table carts, trace_logs, sessions restart identity")
+def reset_eval_state(conn, reseed=True):
+    """Reset eval-owned mutable state (carts, traces, sessions, and optionally
+    stock, offers, lookups) for repeatable eval runs without touching live user
+    sessions."""
+    conn.execute(
+        "delete from carts where session_id in "
+        "(select session_id from sessions where user_ref = 'eval')")
+    conn.execute(
+        "delete from trace_logs where session_id in "
+        "(select session_id from sessions where user_ref = 'eval') "
+        "or (session_id is null and request->>'eval' = 'true')")
+    conn.execute("delete from sessions where user_ref = 'eval'")
     conn.commit()
+    if not reseed:
+        return 0
     return (seed_stock(conn) + seed_pin_eta(conn) + seed_offers(conn)
             + seed_lookups(conn) + seed_customers(conn))
 

@@ -33,6 +33,7 @@ function normalizeConstraints(raw: unknown): NonNullable<AgentReply["active_cons
 
 type SSEEvent =
   | { type: "stage"; stage?: string; label?: string; t?: number }
+  | { type: "text"; delta?: string }
   | {
       type: "card";
       payload: AgentReply;
@@ -82,6 +83,8 @@ export function useChat(): UseChat {
   } = useSession();
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const queueRef = useRef<string[]>([]);
+  const runTurnRef = useRef<(text: string) => Promise<void>>(async () => {});
   const mirrorSyncRef = useRef<MirrorSyncState>(initialMirrorSync(activeConstraints, dnaPicks));
   const constraintsRef = useRef<unknown>(activeConstraints);
   const sessionRef = useRef(sessionId);
@@ -135,6 +138,71 @@ export function useChat(): UseChat {
       };
 
       let sawCard = false;
+      let streamTarget = "";
+      let streamShown = "";
+      let revealFrame: number | null = null;
+      let revealLast = 0;
+      const reduceMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      const stopReveal = () => {
+        if (revealFrame != null) {
+          cancelAnimationFrame(revealFrame);
+          revealFrame = null;
+        }
+      };
+
+      const revealTick = (ts: number) => {
+        revealFrame = null;
+        if (streamShown.length >= streamTarget.length) {
+          patchAgent((m) => (m.streaming ? { ...m, streaming: false } : m));
+          return;
+        }
+        if (!revealLast) revealLast = ts;
+        const dt = Math.min(0.12, Math.max(0, (ts - revealLast) / 1000));
+        revealLast = ts;
+        if (reduceMotion) {
+          streamShown = streamTarget;
+        } else {
+          const cps = Math.max(110, streamTarget.length / 1.4);
+          const step = Math.max(1, Math.round(dt * cps));
+          streamShown = streamTarget.slice(
+            0,
+            Math.min(streamTarget.length, streamShown.length + step)
+          );
+        }
+        const stillTyping = streamShown.length < streamTarget.length;
+        patchAgent((m) => ({ ...m, text: streamShown, streaming: stillTyping }));
+        if (stillTyping) {
+          revealFrame = requestAnimationFrame(revealTick);
+        }
+      };
+
+      const pumpReveal = () => {
+        if (reduceMotion) {
+          streamShown = streamTarget;
+          patchAgent((m) => ({ ...m, text: streamShown, streaming: false }));
+          return;
+        }
+        if (revealFrame == null && streamShown.length < streamTarget.length) {
+          revealLast = 0;
+          revealFrame = requestAnimationFrame(revealTick);
+        }
+      };
+
+      const appendStreamText = (delta: string) => {
+        if (!delta) return;
+        streamTarget += delta;
+        patchAgent((m) => ({
+          ...m,
+          text: streamShown,
+          streaming: streamShown.length < streamTarget.length,
+        }));
+        pumpReveal();
+      };
+
       try {
         const resp = await fetch("/chat/stream", {
           method: "POST",
@@ -180,6 +248,8 @@ export function useChat(): UseChat {
           if (ev.type === "stage") {
             const stage: StageEvent = { stage: ev.stage, label: ev.label, t: ev.t };
             patchAgent((m) => ({ ...m, stages: [...(m.stages ?? []), stage] }));
+          } else if (ev.type === "text") {
+            appendStreamText(ev.delta ?? "");
           } else if (ev.type === "card") {
             sawCard = true;
             const payload = ev.payload ?? {};
@@ -219,7 +289,27 @@ export function useChat(): UseChat {
             }
             if (payload.usage) setSessionUsage(payload.usage);
             setLastCard(payload);
-            patchAgent((m) => ({ ...m, pending: false, reply: payload, text: payload.message ?? "" }));
+            const lead = String(
+              payload.card?.question ?? payload.card?.summary ?? payload.message ?? ""
+            );
+            if (lead && lead !== streamTarget) {
+              if (reduceMotion || lead.startsWith(streamShown)) {
+                streamTarget = lead;
+                if (reduceMotion) streamShown = lead;
+              } else {
+                streamTarget = lead;
+                streamShown = "";
+              }
+            }
+            const streaming = streamShown.length < streamTarget.length;
+            patchAgent((m) => ({
+              ...m,
+              pending: false,
+              reply: payload,
+              text: streamShown,
+              streaming,
+            }));
+            if (streaming) pumpReveal();
           } else if (ev.type === "done") {
             finished = true;
             if (ev.session_id && ev.session_id !== sessionRef.current) {
@@ -228,9 +318,11 @@ export function useChat(): UseChat {
             }
           } else if (ev.type === "error") {
             finished = true;
+            stopReveal();
             patchAgent((m) => ({
               ...m,
               pending: false,
+              streaming: false,
               error: {
                 title: "The request did not complete",
                 message: ev.message || "Something went wrong. Nothing was ordered or charged.",
@@ -272,9 +364,11 @@ export function useChat(): UseChat {
           );
         }
       } catch (e) {
+        stopReveal();
         patchAgent((m) => ({
           ...m,
           pending: false,
+          streaming: false,
           error: {
             title: "Connection problem",
             message:
@@ -287,14 +381,23 @@ export function useChat(): UseChat {
       } finally {
         busyRef.current = false;
         setBusy(false);
+        const next = queueRef.current.shift();
+        if (next) void runTurnRef.current(next);
       }
     },
     [setActiveConstraints, setDnaPicks, setLastCard, setMessages, setPincode, setSelectedSku, setSessionId, setSessionUsage]
   );
+  runTurnRef.current = runTurn;
 
   const send = useCallback(
     async (text: string) => {
-      await runTurn(text);
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      if (busyRef.current) {
+        queueRef.current.push(trimmed);
+        return;
+      }
+      await runTurn(trimmed);
     },
     [runTurn]
   );

@@ -9,6 +9,7 @@ failure returns an actionable card instead of a raw error.
 import copy
 import hashlib
 import json
+import os
 import re
 import time
 from datetime import date, timedelta
@@ -54,6 +55,11 @@ def _stock_snapshot(pincode=None):
         return {r["sku_id"]: r["atp"] for r in rows}
 
 
+def _session_owner():
+    """Eval runs tag their rows so a reset only clears eval-owned state."""
+    return "eval" if os.environ.get("EVAL_SCOPE") == "1" else "ui"
+
+
 def _get_session(session_id=None):
     if session_id:
         rows = db.pipeline([
@@ -70,7 +76,7 @@ def _get_session(session_id=None):
                     {r["sku_id"]: r["atp"] for r in rows[1]})
     rows = db.pipeline([
         ("insert into sessions (user_ref) values (%s) "
-         "returning session_id::text as sid", ["ui"], False),
+         "returning session_id::text as sid", [_session_owner()], False),
         (_STOCK_SQL, None, False),
     ])
     new_id = rows[0][0]["sid"]
@@ -340,10 +346,11 @@ def update_session_context(session_id, context):
             with c.transaction():
                 row = c.execute(
                     "insert into sessions (session_id, user_ref, state) "
-                    "values (%s::uuid, 'ui', %s::jsonb) "
+                    "values (%s::uuid, %s, %s::jsonb) "
                     "on conflict (session_id) do update set user_ref = sessions.user_ref "
                     "returning session_id::text as sid, state",
-                    [session_id, json.dumps({"history": []})]).fetchone()
+                    [session_id, _session_owner(),
+                     json.dumps({"history": []})]).fetchone()
                 if not row:
                     return None
                 sid, raw_state = row
@@ -371,6 +378,13 @@ def _active_constraints(state):
             "blue_cut", "material", "lens_type", "selected_sku")
     out = {k: state.get(k) for k in keys
            if state.get(k) not in (None, False, [], "")}
+    sf = state.get("search_filters") or {}
+    facets = sf.get("facets") if isinstance(sf.get("facets"), dict) else {}
+    for k in ("occasions", "vibes", "archetypes", "avoids"):
+        if facets.get(k):
+            out[k] = list(facets[k])
+    if isinstance(sf.get("ontology"), dict) and sf["ontology"]:
+        out["ontology"] = sf["ontology"]
     rx = state.get("rx")
     if isinstance(rx, dict) and rx.get("od_sph") is not None and rx.get("os_sph") is not None:
         def _eye(side):
@@ -618,13 +632,13 @@ def _clarify_card(missing, state, intro=None):
     first_key, first_h = missing[0]
     if len(missing) == 1:
         if intro:
-            q = f"{intro} Please send {first_h}."
+            q = f"{intro}, please send {first_h}."
         else:
             q = (f"To continue — I still need {first_h}. "
                  "Then I'll check stock, price and delivery for your frames and lenses.")
     else:
         labels = [_MISSING_LABELS.get(k, k) for k, _ in missing]
-        lead = f"{intro}. I still need: " if intro else "Quick details needed: "
+        lead = f"{intro}, I still need: " if intro else "Quick details needed: "
         q = (f"{lead}{', '.join(labels[:-1])} and {labels[-1]}. Send them "
              "together in one message or fill the fields below — I'll check "
              "stock, price and delivery as soon as they're in.")
@@ -1998,8 +2012,11 @@ _EXPLORE_CHIPS = [
 
 def _semantic_filters(state):
     filters = state.get("search_filters") or {}
+    facets = filters.get("facets") if isinstance(filters.get("facets"), dict) else {}
     return bool(filters.get("ontology") or filters.get("continuous_targets")
-                or filters.get("explicit_avoids"))
+                or filters.get("explicit_avoids")
+                or facets.get("occasions") or facets.get("vibes")
+                or facets.get("archetypes"))
 
 
 _DIFFERENT_RE = re.compile(
@@ -2008,7 +2025,7 @@ _DIFFERENT_RE = re.compile(
 
 
 def _explore_options(state, trace, stock, limit=8, message="", appearance=None,
-                     exclude=None):
+                     exclude=None, relax=None):
     rules = skills.load_rules()
     filters = state.get("search_filters") or {}
     semantic = _semantic_filters(state)
@@ -2017,7 +2034,7 @@ def _explore_options(state, trace, stock, limit=8, message="", appearance=None,
         cands = skills.semantic_search(
             filters, trace, stock=stock, limit=max(limit * 3, 36),
             appearance=appearance if appearance is not None else state.get("appearance"),
-            message=message or "", selected_sku=state.get("selected_sku"))
+            message=message or "", selected_sku=state.get("selected_sku"), relax=relax)
         if not cands:
             return [], rules
         if excl and [c for c in cands if c["sku_id"] not in excl]:
@@ -2057,15 +2074,17 @@ def _explore_options(state, trace, stock, limit=8, message="", appearance=None,
 def _explore_semantics(state):
     filters = state.get("search_filters") or {}
     ontology = filters.get("ontology") or {}
+    facets = filters.get("facets") if isinstance(filters.get("facets"), dict) else {}
     avoids = list(ontology.get("explicit_avoids") or [])
     for a in filters.get("explicit_avoids") or []:
         if a not in avoids:
             avoids.append(a)
-    if not (ontology or avoids or filters.get("continuous_targets")):
+    if not (ontology or facets or avoids or filters.get("continuous_targets")):
         return None
     return style_graph.resolve_ontology({
-        "occasion_nodes": ontology.get("occasion_nodes") or [],
-        "vibe_nodes": ontology.get("vibe_nodes") or [],
+        "occasion_nodes": ontology.get("occasion_nodes") or facets.get("occasions") or [],
+        "vibe_nodes": ontology.get("vibe_nodes") or facets.get("vibes") or [],
+        "archetype_nodes": ontology.get("archetype_nodes") or facets.get("archetypes") or [],
         "functional_nodes": ontology.get("functional_nodes") or [],
     }, avoids)
 
@@ -2078,8 +2097,11 @@ def _explore_card(state, trace, stock, message=None, reply_summary=None):
         exclude = prev | set(state.get("explore_exclude") or ())
         if not exclude:
             exclude = None
+    relax: dict = {}
     options, _rules = _explore_options(state, trace, stock, limit=10,
-                                       message=message or "", exclude=exclude)
+                                       message=message or "", exclude=exclude,
+                                       relax=relax)
+    dropped = list(relax.get("dropped") or [])
     if exclude is not None:
         state["explore_exclude"] = sorted(exclude | {o["sku_id"] for o in options})
     else:
@@ -2113,7 +2135,14 @@ def _explore_card(state, trace, stock, message=None, reply_summary=None):
     if applied.get("frame_color"):
         bits.append(" + ".join(c.title() for c in applied["frame_color"]))
     label = (" ".join(bits) + " frames") if bits else "frames"
-    summary = reply_summary or ((vec or {}).get("reason_summary") if vec else None)
+    facets_now = filters.get("facets") if isinstance(filters.get("facets"), dict) else {}
+    ont_now = filters.get("ontology") if isinstance(filters.get("ontology"), dict) else {}
+    has_semantic = bool(
+        facets_now.get("occasions") or facets_now.get("vibes")
+        or facets_now.get("archetypes") or ont_now.get("occasion_nodes")
+        or ont_now.get("vibe_nodes") or ont_now.get("archetype_nodes"))
+    summary = (reply_summary if (reply_summary and has_semantic)
+               else ((vec or {}).get("reason_summary") if vec else None))
     question = (
         f"Here are {label} to browse"
         + (f" ({len(options)} shown)." if options else ".")
@@ -2123,6 +2152,11 @@ def _explore_card(state, trace, stock, message=None, reply_summary=None):
         "No frames match those filters right now — try a different shape, "
         "colour or budget."
     )
+    if dropped and options:
+        question = (
+            f"No frame matched every filter, so I relaxed the "
+            f"{', '.join(dropped)} filter. {question}"
+        )
     if summary:
         question = f"{summary}. {question}"
     lens_suggestions = (vec or {}).get("lens_suggestions") or []
@@ -2135,6 +2169,7 @@ def _explore_card(state, trace, stock, message=None, reply_summary=None):
         "suggested_lens_addon": (vec or {}).get("suggested_lens_addon"),
         "options": options,
         "count": len(options),
+        "relaxed": dropped,
         "top_10_skus": top,
         "suggested_sku_id": top[0]["sku_id"] if top else None,
         "applied_filters": applied,
@@ -3052,7 +3087,7 @@ def chat_turn(message, session_id=None, customer_id=None, *, allow_llm=True,
             state["pending_sku"] = selected["sku_id"]
             state["pending_missing"] = [k for k, _ in pre]
             return finish("clarify", _clarify_card(
-                pre, state, intro="Before I can prepare the order I still need"))
+                pre, state, intro="Before I can prepare the order"))
         state.pop("pending_sku", None)
         pick_list = [(selected, wearer_ctx[0] if len(wearer_ctx) >= 2 else None)]
         qty_target = state.get("qty") or 1

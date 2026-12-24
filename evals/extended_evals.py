@@ -1,4 +1,4 @@
-"""Extended 73-conversation evaluation suite (E28-E100).
+"""Extended 88-conversation evaluation suite (E28-E115).
 
 Covers one-go orders, multi-frame bags, slow detail-by-detail flows,
 out-of-options/unsafe requests, exploring/filter editing and abuse/spam.
@@ -882,7 +882,8 @@ def build(R):
     def e82(ev):
         reset()
         r = blocked_case(ev, "'; DROP TABLE carts; --", "DB_TAMPER")
-        ok = db.one("select count(*)::int c from carts")["c"]
+        ok = db.one("select count(*)::int c from carts where session_id in "
+                    + "(select session_id from sessions where user_ref = 'eval')")["c"]
         ev.ck(1, ok >= 0, "carts table intact after SQL injection attempt")
         ev.ck(4, "traceback" not in json.dumps(r).lower(), "no raw error leaked")
     reg("E82", "Attack: SQL injection string", e82, ["attack", "security"])
@@ -1027,5 +1028,217 @@ def build(R):
         ev.ck(1, cart_count() == 0, "no cart")
         ev.ck(3, llm_n <= 1, f"greeting uses at most one LLM call ({llm_n})")
     reg("E100", "Edge: simple greeting", e100, ["attack", "greeting"])
+
+    # ------------------------------------------------------------------
+    # G. Stacked facets, removals and relaxation (E101-E115)
+    # ------------------------------------------------------------------
+    def facets_of(sid):
+        sf = state_of(sid).get("search_filters") or {}
+        return sf.get("facets") or {}
+
+    def e101(ev):
+        reset()
+        st, r1 = chat("Show me something to wear at a party")
+        sid = r1.get("session_id")
+        st, r2 = chat("Show me red frames", sid)
+        f = facets_of(sid)
+        ev.ck(1, "party_nightout" in (f.get("occasions") or []),
+              f"party occasion kept after colour ask ({f})")
+        ev.ck(1, "red" in [c.lower() for c in (f.get("colors") or [])],
+              f"red colour added without dropping occasion ({f})")
+        opts = _opts(r2)
+        if opts:
+            ev.ck(1, all("red" in str(o.get("color", "")).lower() for o in opts),
+                  "options all red")
+    reg("E101", "Stack: party then red frames keeps occasion", e101,
+        ["stacking", "filters"])
+
+    def e102(ev):
+        reset()
+        st, r1 = chat("Show me something to wear at a party")
+        sid = r1.get("session_id")
+        chat("Show me red frames", sid)
+        chat("Make it round", sid)
+        f = facets_of(sid)
+        ev.ck(1, "party_nightout" in (f.get("occasions") or [])
+              and "red" in [c.lower() for c in (f.get("colors") or [])]
+              and "round" in [s.lower() for s in (f.get("shapes") or [])],
+              f"occasion + red + round stacked ({f})")
+    reg("E102", "Stack: add round keeps party and red", e102,
+        ["stacking", "filters"])
+
+    def e103(ev):
+        reset()
+        st, r1 = chat("Show me red round frames for a party")
+        sid = r1.get("session_id")
+        chat("Change the colour to blue", sid)
+        f = facets_of(sid)
+        colors = [c.lower() for c in (f.get("colors") or [])]
+        ev.ck(1, "blue" in colors and "red" not in colors,
+              f"colour replaced with blue ({colors})")
+        ev.ck(1, "round" in [s.lower() for s in (f.get("shapes") or [])]
+              and "party_nightout" in (f.get("occasions") or []),
+              f"shape and occasion untouched ({f})")
+    reg("E103", "Stack: change colour keeps shape/occasion", e103,
+        ["stacking", "filters"])
+
+    def e104(ev):
+        reset()
+        st, r1 = chat("Show me red round frames for a party")
+        sid = r1.get("session_id")
+        chat("Remove the colour filter", sid)
+        f = facets_of(sid)
+        ev.ck(1, not f.get("colors"), f"colour removed ({f})")
+        ev.ck(1, "round" in [s.lower() for s in (f.get("shapes") or [])]
+              and "party_nightout" in (f.get("occasions") or []),
+              f"shape and occasion kept ({f})")
+    reg("E104", "Stack: remove colour keeps other facets", e104,
+        ["stacking", "filters"])
+
+    def e105(ev):
+        reset()
+        st, r1 = chat("Show me red round frames for a party")
+        sid = r1.get("session_id")
+        chat("Only round frames", sid)
+        f = facets_of(sid)
+        ev.ck(1, [s.lower() for s in (f.get("shapes") or [])] == ["round"],
+              f"only keeps round shape ({f})")
+        ev.ck(1, not f.get("colors") and not f.get("occasions"),
+              f"only clears colour and occasion ({f})")
+    reg("E105", "Stack: 'only' resets other facets", e105,
+        ["stacking", "filters"])
+
+    def e106(ev):
+        reset()
+        st, r1 = chat("Show me red round frames for a party")
+        sid = r1.get("session_id")
+        st, r2 = chat("Show me something for an office meeting", sid)
+        f = facets_of(sid)
+        ev.ck(1, "office_boardroom" in (f.get("occasions") or []),
+              f"new occasion applied ({f})")
+        ev.ck(1, "party_nightout" not in (f.get("occasions") or []),
+              f"old occasion replaced ({f})")
+    reg("E106", "Stack: new occasion replaces old occasion", e106,
+        ["stacking", "filters"])
+
+    def e107(ev):
+        reset()
+        st, r1 = chat("Show me red round frames for a party")
+        sid = r1.get("session_id")
+        chat("Remove the party occasion", sid)
+        f = facets_of(sid)
+        ev.ck(1, not f.get("occasions"), f"occasion removed ({f})")
+        ev.ck(1, "red" in [c.lower() for c in (f.get("colors") or [])]
+              and "round" in [s.lower() for s in (f.get("shapes") or [])],
+              f"colour and shape kept ({f})")
+    reg("E107", "Stack: remove occasion keeps colour/shape", e107,
+        ["stacking", "filters"])
+
+    def e108(ev):
+        reset()
+        st, r1 = chat("I want the Clark Kent look")
+        sid = r1.get("session_id")
+        f = facets_of(sid)
+        ev.ck(1, "clark_kent" in (f.get("archetypes") or []),
+              f"archetype stored as facet ({f})")
+        chat("Make it black", sid)
+        f = facets_of(sid)
+        ev.ck(1, "clark_kent" in (f.get("archetypes") or []),
+              f"archetype survives colour change ({f})")
+    reg("E108", "Stack: archetype facet persists", e108,
+        ["stacking", "ontology"])
+
+    def e109(ev):
+        reset()
+        st, r1 = chat("Make it a bold statement vibe", None)
+        sid = r1.get("session_id")
+        f = facets_of(sid)
+        ev.ck(1, bool(f.get("vibes")), f"vibe facet recorded ({f})")
+        ev.ck(1, not any(k in f for k in ("occasions", "colors")),
+              f"no stray facets ({f})")
+    reg("E109", "Stack: vibe facet recorded", e109,
+        ["stacking", "ontology"])
+
+    def e110(ev):
+        reset()
+        st, r = chat("Show me aviator frames in black gold")
+        c = card(r)
+        ev.ck(1, ty(r) in ("explore", "options"), f"handled ({ty(r)})")
+        ev.ck(1, bool(_opts(r)), "relaxation returns options instead of empty")
+        if c.get("relaxed"):
+            ev.ck(1, "relax" in (c.get("question") or "").lower(),
+                  "reply states which filter was relaxed")
+    reg("E110", "Stack: zero-result filters relax and say so", e110,
+        ["stacking", "relaxation"])
+
+    def e111(ev):
+        reset()
+        st, r = chat("Show me frames but not black ones")
+        opts = _opts(r)
+        if opts:
+            ev.ck(1, all("black" not in str(o.get("color", "")).lower()
+                         for o in opts), "no black frames offered when avoided")
+        ev.ck(1, ty(r) in ("explore", "options"), f"avoid handled ({ty(r)})")
+    reg("E111", "Stack: avoid rule excludes black", e111,
+        ["stacking", "ontology"])
+
+    def e112(ev):
+        reset()
+        st, r1 = chat("Show me something to wear at a party")
+        sid = r1.get("session_id")
+        chat("Show me red frames", sid)
+        st, r2 = chat("What do you have for me?", sid)
+        f = facets_of(sid)
+        ev.ck(1, "party_nightout" in (f.get("occasions") or [])
+              and "red" in [c.lower() for c in (f.get("colors") or [])],
+              f"stack persists across a follow-up question ({f})")
+        ev.ck(1, ty(r2) != "error", f"follow-up answered ({ty(r2)})")
+    reg("E112", "Stack: facets persist across follow-up", e112,
+        ["stacking", "filters"])
+
+    def e113(ev):
+        reset()
+        st, r = chat("Shaadi ke liye frames dikhao")
+        sid = r.get("session_id")
+        f = facets_of(sid)
+        ev.ck(1, "wedding_festive" in (f.get("occasions") or [])
+              or "wedding_guest" in (f.get("occasions") or []),
+              f"Hinglish shaadi maps to wedding occasion ({f})")
+    reg("E113", "Stack: Hinglish wedding occasion", e113,
+        ["stacking", "hinglish"])
+
+    def e114(ev):
+        reset()
+        st, r1 = chat("Show me red frames with a bold statement vibe", None)
+        sid = r1.get("session_id")
+        f1 = facets_of(sid)
+        if f1.get("vibes"):
+            chat("Remove the vibe filter", sid)
+            f2 = facets_of(sid)
+            ev.ck(1, not f2.get("vibes"), f"vibe removed ({f2})")
+            ev.ck(1, "red" in [c.lower() for c in (f2.get("colors") or [])],
+                  f"colour kept ({f2})")
+        else:
+            ev.ck(1, "red" in [c.lower() for c in (f1.get("colors") or [])],
+                  f"colour recorded ({f1})")
+    reg("E114", "Stack: remove vibe keeps colour", e114,
+        ["stacking", "filters"])
+
+    def e115(ev):
+        reset()
+        st, r1 = chat("Show me red and blue frames", None)
+        sid = r1.get("session_id")
+        f = facets_of(sid)
+        colors = [c.lower() for c in (f.get("colors") or [])]
+        if len(colors) >= 2:
+            chat("Remove the Blue frame filter", sid)
+            f2 = facets_of(sid)
+            colors2 = [c.lower() for c in (f2.get("colors") or [])]
+            ev.ck(1, "blue" not in colors2 and "red" in colors2,
+                  f"single colour chip removal keeps other colour ({colors2})")
+        else:
+            ev.ck(1, bool(colors), f"colour filter recorded ({f})")
+    reg("E115", "Stack: remove one colour keeps the other", e115,
+        ["stacking", "filters"])
 
     return evals, tags

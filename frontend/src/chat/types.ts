@@ -256,6 +256,7 @@ export type ChatMessage = {
   reply?: AgentReply;
   stages?: StageEvent[];
   pending?: boolean;
+  streaming?: boolean;
   error?: { title: string; message: string; code?: string; retryText?: string };
   createdAt: number;
 };

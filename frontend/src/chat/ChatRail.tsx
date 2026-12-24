@@ -4,6 +4,40 @@ import { useSession } from "../session/SessionState";
 import { useChat } from "./useChat";
 import { useVoice, type VoiceStatus } from "./useVoice";
 import type { AgentCard, AgentReply, ChatMessage, OfferItem, OptionItem } from "./types";
+import { facetChips } from "../tryon/slate";
+
+export function FacetChipBar({
+  constraints,
+  onRemove,
+  busy,
+}: {
+  constraints: unknown;
+  onRemove: (text: string) => void;
+  busy?: boolean;
+}) {
+  const chips = useMemo(() => facetChips(constraints), [constraints]);
+  if (!chips.length) return null;
+  return (
+    <div className="facet-chips" role="group" aria-label="Active filters">
+      {chips.map((chip) => (
+        <button
+          key={chip.key}
+          type="button"
+          className="facet-chip"
+          disabled={busy}
+          title={chip.removeText.replace(/^remove the /, "Remove ")}
+          aria-label={`Remove ${chip.dimension} filter: ${chip.label}`}
+          onClick={() => onRemove(chip.removeText)}
+        >
+          <span className="facet-chip-k">{chip.label}</span>
+          <span className="facet-chip-x" aria-hidden="true">
+            ×
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
 
 const VOICE_LABELS: Record<VoiceStatus, string> = {
   idle: "Voice ready",
@@ -393,11 +427,15 @@ function MessageCard({
   busy,
   onSend,
   collapseProducts = false,
+  leadText,
+  streaming = false,
 }: {
   reply: AgentReply;
   busy: boolean;
   onSend: (text: string) => void;
   collapseProducts?: boolean;
+  leadText?: string;
+  streaming?: boolean;
 }) {
   const { selectedSku, setSelectedSku, syncContextToBackend } = useSession();
   const card: AgentCard = reply.card ?? {};
@@ -437,7 +475,12 @@ function MessageCard({
 
   return (
     <div className={`rail-card type-${type}`}>
-      {(card.question || card.summary) && <p className="rail-lead">{card.question ?? card.summary}</p>}
+      {(leadText ?? card.question ?? card.summary) && (
+        <p className="rail-lead">
+          {leadText ?? card.question ?? card.summary}
+          {streaming && <span className="rail-lead-caret" aria-hidden="true" />}
+        </p>
+      )}
 
       {type === "options" && renderHistoryOptions(card.options)}
 
@@ -1029,7 +1072,13 @@ function fmtRxNum(n: number): string {
   return `${n > 0 ? "+" : ""}${n.toFixed(2)}`;
 }
 
-function ContextSyncStrip() {
+function ContextSyncStrip({
+  onRemoveFacet,
+  busy,
+}: {
+  onRemoveFacet: (text: string) => void;
+  busy: boolean;
+}) {
   const { pincode, setPincode, rx, setRx, activeConstraints } = useSession();
   const [editing, setEditing] = useState<null | "pin" | "rx">(null);
   const [pinDraft, setPinDraft] = useState(/^\d{6}$/.test(pincode) ? pincode : "");
@@ -1080,10 +1129,12 @@ function ContextSyncStrip() {
     setEditing(key);
   };
 
-  if (!effectivePin && !showRx && !editing && !budgetLabel) return null;
+  const chips = facetChips(activeConstraints);
+  if (!effectivePin && !showRx && !editing && !budgetLabel && !chips.length) return null;
 
   return (
     <div className="rail-sync" aria-label="Saved order details">
+      {(effectivePin || budgetLabel || showRx) && (
       <div className="rail-sync-row">
         {effectivePin && (
           <button
@@ -1114,6 +1165,8 @@ function ContextSyncStrip() {
           </button>
         )}
       </div>
+      )}
+      <FacetChipBar constraints={activeConstraints} onRemove={onRemoveFacet} busy={busy} />
 
       {editing === "pin" && (
         <div className="rail-sync-edit-wrap">
@@ -1310,7 +1363,7 @@ export default function ChatRail() {
 
   const submit = (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || busy) return;
+    if (!trimmed) return;
     setDraft("");
     setChatOpen(true);
     void send(trimmed);
@@ -1477,7 +1530,7 @@ export default function ChatRail() {
                 type="button"
                 className="rail-history-btn"
                 aria-expanded={true}
-                aria-label="Chat"
+                aria-label="Open chat"
                 title="Chat"
                 onClick={() => setChatOpen(true)}
               >
@@ -1498,7 +1551,7 @@ export default function ChatRail() {
             </div>
           </header>
 
-          <ContextSyncStrip />
+          <ContextSyncStrip onRemoveFacet={(text) => { void send(text); }} busy={busy} />
           {tuning && (
             <span className="tuning-pill rail-tuning" role="status" aria-live="polite">
               <i className="tuning-spin" aria-hidden="true" />
@@ -1541,6 +1594,8 @@ export default function ChatRail() {
                   busy={busy}
                   onSend={submit}
                   collapseProducts={m.id !== latestProductId}
+                  leadText={m.streaming ? m.text : undefined}
+                  streaming={m.streaming}
                 />
               )}
               {m.error && (
